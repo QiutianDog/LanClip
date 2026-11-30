@@ -1,4 +1,4 @@
-import { FormEvent, ReactNode, useCallback, useEffect, useState } from "react";
+import { FormEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "./App.css";
 
@@ -30,10 +30,12 @@ type Transfer = {
   success: boolean;
   thumbnailDataUrl?: string;
 };
+type TrayIconStyle = "white" | "black";
 type Snapshot = {
   deviceId: string;
   deviceName: string;
   syncEnabled: boolean;
+  trayIconStyle: TrayIconStyle;
   pairing?: PairingSession;
   peers: Peer[];
   discovered: DiscoveredDevice[];
@@ -71,6 +73,7 @@ const demoSnapshot: Snapshot = {
   deviceId: "preview-device",
   deviceName: "COURSE-STUDIO",
   syncEnabled: true,
+  trayIconStyle: "white",
   peers: [],
   discovered: [],
   transfers: [],
@@ -207,6 +210,7 @@ function App() {
 
   const startPairing = () => run("pairing", "start_pairing").catch(() => undefined);
   const toggleSync = () => run("sync", "set_sync_enabled", { enabled: !snapshot.syncEnabled }).catch(() => undefined);
+  const changeTrayIconStyle = (style: TrayIconStyle) => run("tray-icon", "set_tray_icon_style", { style }).catch(() => undefined);
   const startMirror = (deviceId?: string) => run("mirror-start", "start_mirror", { deviceId: deviceId ?? null, address: mirrorAddress.trim() || null, port: Number(mirrorPort) || 5555, control: mirrorControl, mouseMode: mirrorMouseMode, maxFps: mirrorMaxFps, audio: mirrorAudio, screenOff: mirrorScreenOff }).catch(() => undefined);
   const stopMirror = () => run("mirror-stop", "stop_mirror").catch(() => undefined);
 
@@ -269,7 +273,7 @@ function App() {
         {page === "devices" && <DevicesPage snapshot={snapshot} busy={busy} onStartPairing={startPairing} onPair={setPairTarget} onUnpair={(id) => run(`unpair-${id}`, "unpair_device", { deviceId: id }).catch(() => undefined)} />}
         {page === "mirror" && <MirrorPage platform={systemStatus?.platform} status={mirrorStatus} devices={mirrorDevices} busy={busy} address={mirrorAddress} setAddress={setMirrorAddress} port={mirrorPort} setPort={setMirrorPort} control={mirrorControl} setControl={setMirrorControl} mouseMode={mirrorMouseMode} setMouseMode={setMirrorMouseMode} maxFps={mirrorMaxFps} setMaxFps={setMirrorMaxFps} audio={mirrorAudio} setAudio={setMirrorAudio} screenOff={mirrorScreenOff} setScreenOff={setMirrorScreenOff} onRefreshDevices={refreshMirrorDevices} onStart={startMirror} onStop={stopMirror} onUnbind={(id) => run(`mirror-unbind-${id}`, "unbind_mirror_device", { deviceId: id }).then(refreshMirrorDevices).catch(() => undefined)} />}
         {page === "activity" && <ActivityPage transfers={snapshot.transfers} onClear={() => run("clear", "clear_history").catch(() => undefined)}/>}
-        {page === "settings" && <SettingsPage snapshot={snapshot} systemStatus={systemStatus} busy={busy} onToggle={toggleSync} onRename={() => setRenameOpen(true)} onAutostart={() => run("autostart", "set_autostart", { enabled: !systemStatus?.autostartEnabled }).catch(() => undefined)} onFirewall={() => run("firewall", "repair_firewall").catch(() => undefined)}/>}
+        {page === "settings" && <SettingsPage snapshot={snapshot} systemStatus={systemStatus} busy={busy} onToggle={toggleSync} onTrayIconStyle={changeTrayIconStyle} onRename={() => setRenameOpen(true)} onAutostart={() => run("autostart", "set_autostart", { enabled: !systemStatus?.autostartEnabled }).catch(() => undefined)} onFirewall={() => run("firewall", "repair_firewall").catch(() => undefined)}/>}
       </main>
 
       {snapshot.pairing && <PairingCodeModal session={snapshot.pairing} onClose={() => run("cancel", "cancel_pairing").catch(() => undefined)}/>}
@@ -434,11 +438,138 @@ function ActivityPage({ transfers, onClear }: { transfers: Transfer[]; onClear: 
   return <div className="page-stack"><div className="section-heading"><div><h2>本次运行的传输</h2><p>退出应用后自动清空，不在磁盘保存内容记录</p></div>{!!transfers.length && <button className="text-button muted" onClick={onClear}>清空记录</button>}</div>{transfers.length ? <div className="transfer-list full">{transfers.map((item) => <TransferRow key={item.id} item={item}/>)}</div> : <div className="large-empty"><span><Icon name="activity" size={30}/></span><h3>还没有传输记录</h3><p>复制文字或截图后，LanClip 会自动将它发送给在线的可信设备。</p></div>}</div>;
 }
 
-function SettingsPage({ snapshot, systemStatus, busy, onToggle, onRename, onAutostart, onFirewall }: { snapshot: Snapshot; systemStatus?: SystemStatus; busy?: string; onToggle: () => void; onRename: () => void; onAutostart: () => void; onFirewall: () => void }) {
+function SettingsPage({ snapshot, systemStatus, busy, onToggle, onTrayIconStyle, onRename, onAutostart, onFirewall }: { snapshot: Snapshot; systemStatus?: SystemStatus; busy?: string; onToggle: () => void; onTrayIconStyle: (style: TrayIconStyle) => void; onRename: () => void; onAutostart: () => void; onFirewall: () => void }) {
   const platform = systemStatus?.platform ?? "windows";
   const isMac = platform === "macos";
   const autostartLabel = systemStatus ? (systemStatus.autostartEnabled ? "已开启" : "已关闭") : "检测中";
-  return <div className="settings-layout"><section className="settings-card"><h2>同步偏好</h2><SettingRow title="自动同步剪贴板" detail="监测并发送新复制的文字和图片"><button className={`switch ${snapshot.syncEnabled ? "on" : ""}`} onClick={onToggle} disabled={busy === "sync"} aria-label="切换自动同步剪贴板"><i/></button></SettingRow><SettingRow title="开机自动启动" detail={`登录系统后静默启动到${isMac ? "菜单栏" : "系统托盘"}`}><span className="setting-action switch-action"><span className="setting-value">{busy === "autostart" ? "正在更新" : autostartLabel}</span><button className={`switch ${systemStatus?.autostartEnabled ? "on" : ""}`} onClick={onAutostart} disabled={!systemStatus || busy === "autostart"} aria-label="切换开机自动启动"><i/></button></span></SettingRow><SettingRow title="关闭窗口行为" detail={`关闭主窗口后继续在${isMac ? "菜单栏" : "系统托盘"}同步`}><span className="health-badge ok"><i/>已启用</span></SettingRow><SettingRow title="图片大小限制" detail="超过限制的图片不会发送"><span className="setting-value">20 MB</span></SettingRow></section><section className="settings-card"><h2>安全与网络</h2><SettingRow title="系统安全凭据" detail={`设备密钥存放在 ${isMac ? "macOS Keychain" : "Windows Credential Manager"}`}><span className={`health-badge ${systemStatus?.secureStorage ? "ok" : "warn"}`}><i/>{systemStatus?.secureStorage ? "已保护" : "不可用"}</span></SettingRow>{isMac ? <SettingRow title="本地网络权限" detail="首次发现局域网设备时请允许 macOS 本地网络访问"><span className="health-badge ok"><i/>由系统管理</span></SettingRow> : <SettingRow title="Windows 防火墙" detail="允许可信设备通过局域网连接本机"><span className="setting-action">{systemStatus?.firewallReady ? <span className="health-badge ok"><i/>已允许</span> : <button className="secondary-button" onClick={onFirewall} disabled={busy === "firewall"}>{busy === "firewall" ? "等待授权…" : "修复权限"}</button>}</span></SettingRow>}<SettingRow title="安装状态" detail={isMac ? "开发运行和正式安装都支持菜单栏常驻" : "安装版可自动维护防火墙规则和快捷方式"}><span className={`health-badge ${systemStatus?.installedMode ? "ok" : "warn"}`}><i/>{systemStatus?.installedMode ? "已安装" : "开发运行"}</span></SettingRow></section><section className="settings-card"><h2>本机身份</h2><SettingRow title={snapshot.deviceName} detail={`设备 ID · ${snapshot.deviceId}`}><button className="secondary-button" onClick={onRename}>重命名</button></SettingRow></section><section className="settings-card about"><span className="brand-mark"><Icon name="clipboard"/></span><div><h2>LanClip {APP_VERSION}</h2><p>Windows 优先，已支持 Windows ↔ macOS 双向同步</p></div></section></div>;
+  return (
+    <div className="settings-layout">
+      <section className="settings-card">
+        <h2>同步偏好</h2>
+        <SettingRow title="自动同步剪贴板" detail="监测并发送新复制的文字和图片">
+          <button className={`switch ${snapshot.syncEnabled ? "on" : ""}`} onClick={onToggle} disabled={busy === "sync"} aria-label="切换自动同步剪贴板"><i/></button>
+        </SettingRow>
+        <SettingRow title="开机自动启动" detail={`登录系统后静默启动到${isMac ? "菜单栏" : "系统托盘"}`}>
+          <span className="setting-action switch-action">
+            <span className="setting-value">{busy === "autostart" ? "正在更新" : autostartLabel}</span>
+            <button className={`switch ${systemStatus?.autostartEnabled ? "on" : ""}`} onClick={onAutostart} disabled={!systemStatus || busy === "autostart"} aria-label="切换开机自动启动"><i/></button>
+          </span>
+        </SettingRow>
+        <SettingRow title="关闭窗口行为" detail={`关闭主窗口后继续在${isMac ? "菜单栏" : "系统托盘"}同步`}>
+          <span className="health-badge ok"><i/>已启用</span>
+        </SettingRow>
+        <SettingRow title="图片大小限制" detail="超过限制的图片不会发送">
+          <span className="setting-value">20 MB</span>
+        </SettingRow>
+        <SettingRow title="托盘图标设置" detail="选择托盘展示的图标样式">
+          <TrayIconSelect value={snapshot.trayIconStyle ?? "white"} disabled={busy === "tray-icon"} onChange={onTrayIconStyle} />
+        </SettingRow>
+      </section>
+      <section className="settings-card">
+        <h2>安全与网络</h2>
+        <SettingRow title="系统安全凭据" detail={`设备密钥存放在 ${isMac ? "macOS Keychain" : "Windows Credential Manager"}`}>
+          <span className={`health-badge ${systemStatus?.secureStorage ? "ok" : "warn"}`}><i/>{systemStatus?.secureStorage ? "已保护" : "不可用"}</span>
+        </SettingRow>
+        {isMac ? (
+          <SettingRow title="本地网络权限" detail="首次发现局域网设备时请允许 macOS 本地网络访问">
+            <span className="health-badge ok"><i/>由系统管理</span>
+          </SettingRow>
+        ) : (
+          <SettingRow title="Windows 防火墙" detail="允许可信设备通过局域网连接本机">
+            <span className="setting-action">{systemStatus?.firewallReady ? <span className="health-badge ok"><i/>已允许</span> : <button className="secondary-button" onClick={onFirewall} disabled={busy === "firewall"}>{busy === "firewall" ? "等待授权…" : "修复权限"}</button>}</span>
+          </SettingRow>
+        )}
+        <SettingRow title="安装状态" detail={isMac ? "开发运行和正式安装都支持菜单栏常驻" : "安装版可自动维护防火墙规则和快捷方式"}>
+          <span className={`health-badge ${systemStatus?.installedMode ? "ok" : "warn"}`}><i/>{systemStatus?.installedMode ? "已安装" : "开发运行"}</span>
+        </SettingRow>
+      </section>
+      <section className="settings-card">
+        <h2>本机身份</h2>
+        <SettingRow title={snapshot.deviceName} detail={`设备 ID · ${snapshot.deviceId}`}>
+          <button className="secondary-button" onClick={onRename}>重命名</button>
+        </SettingRow>
+      </section>
+      <section className="settings-card about">
+        <span className="brand-mark"><Icon name="clipboard"/></span>
+        <div><h2>LanClip {APP_VERSION}</h2><p>Windows 优先，已支持 Windows ↔ macOS 双向同步</p></div>
+      </section>
+    </div>
+  );
+}
+
+const TRAY_ICON_OPTIONS: { value: TrayIconStyle; label: string; icon: string }[] = [
+  { value: "white", label: "白色", icon: "/tray-white.png" },
+  { value: "black", label: "黑色", icon: "/tray-black.png" },
+];
+
+function TrayIconSelect({ value, disabled, onChange }: { value: TrayIconStyle; disabled: boolean; onChange: (style: TrayIconStyle) => void }) {
+  const [open, setOpen] = useState(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const current = TRAY_ICON_OPTIONS.find((item) => item.value === value) ?? TRAY_ICON_OPTIONS[0];
+
+  useEffect(() => {
+    if (!open) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (rootRef.current && !rootRef.current.contains(event.target as Node)) {
+        setOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setOpen(false);
+    };
+    window.addEventListener("mousedown", handlePointerDown);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", handlePointerDown);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [open]);
+
+  return (
+    <div className="tray-select" ref={rootRef}>
+      <button
+        type="button"
+        className={`tray-select-trigger ${open ? "open" : ""}`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-label="选择托盘展示的图标样式"
+        disabled={disabled}
+        onClick={() => setOpen((prev) => !prev)}
+      >
+        <span className={`tray-icon-preview ${current.value}`}>
+          <img src={current.icon} alt="" />
+        </span>
+        <span className="tray-select-label">{current.label}</span>
+        <span className="tray-select-chevron"><Icon name="arrowDown" size={14} /></span>
+      </button>
+      {open && (
+        <div className="tray-select-menu" role="listbox" aria-label="托盘图标样式">
+          {TRAY_ICON_OPTIONS.map((option) => {
+            const selected = option.value === current.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="option"
+                aria-selected={selected}
+                className={`tray-select-option ${selected ? "selected" : ""}`}
+                onClick={() => {
+                  setOpen(false);
+                  if (option.value !== current.value) onChange(option.value);
+                }}
+              >
+                <span className={`tray-icon-preview ${option.value}`}>
+                  <img src={option.icon} alt="" />
+                </span>
+                <span className="tray-select-label">{option.label}</span>
+                {selected && <span className="tray-select-check"><Icon name="check" size={14} /></span>}
+              </button>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function SettingRow({ title, detail, children }: { title: string; detail: string; children: ReactNode }) { return <div className="setting-row"><div><strong>{title}</strong><span>{detail}</span></div>{children}</div>; }

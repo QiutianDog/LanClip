@@ -184,6 +184,23 @@ h1 { font-size: 26px; line-height: 1.2; letter-spacing: -.7px; margin: 0; }
 .health-badge.warn i { background: #e2a33e; }
 .setting-action { display: flex; align-items: center; }
 .switch-action { gap: 10px; }
+.tray-select { position: relative; flex: 0 0 auto; }
+.tray-select-trigger { min-width: 122px; height: 36px; padding: 0 10px; border: 1px solid #d9e1dd; border-radius: 9px; background: #fafcfb; color: #1f3d34; display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-size: 11px; font-weight: 600; transition: .18s ease; }
+.tray-select-trigger:hover:not(:disabled) { border-color: #9cb5aa; background: white; }
+.tray-select-trigger.open { border-color: #4d7a6c; background: white; box-shadow: 0 0 0 3px #2d6b5915; }
+.tray-select-trigger:disabled { opacity: .55; cursor: not-allowed; }
+.tray-select-label { margin-top: 0 !important; color: #1f3d34 !important; font-size: 11px !important; font-weight: 600; white-space: nowrap; }
+.tray-select-chevron { margin-top: 0 !important; margin-left: auto; color: #71857d !important; display: grid; place-items: center; transition: transform .18s ease; }
+.tray-select-trigger.open .tray-select-chevron { transform: rotate(180deg); }
+.tray-icon-preview { margin-top: 0 !important; width: 22px; height: 22px; border-radius: 6px; display: grid; place-items: center; flex: 0 0 auto; overflow: visible !important; }
+.tray-icon-preview.white { background: #1c2c27; border: 1px solid #2b3f39; }
+.tray-icon-preview.black { background: #eef3f0; border: 1px solid #d6e0db; }
+.tray-icon-preview img { width: 14px; height: 14px; display: block; object-fit: contain; }
+.tray-select-menu { position: absolute; right: 0; top: calc(100% + 6px); z-index: 20; min-width: 140px; padding: 5px; border: 1px solid #d9e1dd; border-radius: 11px; background: white; box-shadow: 0 12px 30px #172d2724; display: grid; gap: 3px; animation: rise .14s ease; }
+.tray-select-option { width: 100%; height: 34px; padding: 0 9px; border: 0; border-radius: 8px; background: transparent; display: flex; align-items: center; gap: 8px; cursor: pointer; text-align: left; transition: background .14s ease; }
+.tray-select-option:hover { background: #f2f6f4; }
+.tray-select-option.selected { background: #eaf4ef; }
+.tray-select-check { margin-top: 0 !important; margin-left: auto; color: #24684d !important; display: grid; place-items: center; }
 .settings-card.about { display: flex; align-items: center; gap: 13px; }
 .settings-card.about h2 { margin: 0 0 3px; font-size: 12px; }
 .settings-card.about p { margin: 0; color: #889690; font-size: 9px; }

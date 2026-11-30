@@ -104,6 +104,7 @@ impl AppState {
             device_id: self.config.device_id.clone(),
             device_name: self.config.device_name.clone(),
             sync_enabled: self.config.sync_enabled,
+            tray_icon_style: self.config.tray_icon_style,
             pairing: self.pairing.clone(),
             peers,
             discovered,
