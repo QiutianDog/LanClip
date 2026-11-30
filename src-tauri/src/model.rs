@@ -6,12 +6,22 @@ pub const TRANSFER_PORT: u16 = 44778;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const ONLINE_TTL_MILLIS: u64 = 8_000;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum TrayIconStyle {
+    #[default]
+    White,
+    Black,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PersistedConfig {
     pub device_id: String,
     pub device_name: String,
     pub sync_enabled: bool,
+    #[serde(default)]
+    pub tray_icon_style: TrayIconStyle,
     pub peers: HashMap<String, TrustedPeer>,
     #[serde(default)]
     pub mirror_devices: HashMap<String, TrustedMirrorDevice>,
@@ -26,6 +36,7 @@ impl PersistedConfig {
             device_id: uuid::Uuid::new_v4().to_string(),
             device_name: computer,
             sync_enabled: true,
+            tray_icon_style: TrayIconStyle::White,
             peers: HashMap::new(),
             mirror_devices: HashMap::new(),
         }
@@ -180,6 +191,7 @@ pub struct AppSnapshot {
     pub device_id: String,
     pub device_name: String,
     pub sync_enabled: bool,
+    pub tray_icon_style: TrayIconStyle,
     pub pairing: Option<PairingSession>,
     pub peers: Vec<PeerView>,
     pub discovered: Vec<DiscoveredDevice>,
@@ -253,5 +265,27 @@ mod tests {
         let json = serde_json::to_string(&peer).unwrap();
         assert!(!json.contains("must-not-leak"));
         assert!(!json.contains("sharedKey"));
+    }
+
+    #[test]
+    fn persisted_config_defaults_tray_icon_style_to_white() {
+        let json = r#"{
+            "deviceId":"dev-1",
+            "deviceName":"主机",
+            "syncEnabled":true,
+            "peers":{}
+        }"#;
+        let config: PersistedConfig = serde_json::from_str(json).unwrap();
+        assert_eq!(config.tray_icon_style, TrayIconStyle::White);
+    }
+
+    #[test]
+    fn tray_icon_style_round_trips_as_camel_case() {
+        let mut config = PersistedConfig::new();
+        config.tray_icon_style = TrayIconStyle::Black;
+        let json = serde_json::to_string(&config).unwrap();
+        assert!(json.contains(r#""trayIconStyle":"black""#));
+        let decoded: PersistedConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.tray_icon_style, TrayIconStyle::Black);
     }
 }

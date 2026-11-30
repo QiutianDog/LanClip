@@ -8,7 +8,10 @@ mod state;
 mod system;
 
 use clipboard::SystemClipboard;
-use model::{AppSnapshot, MirrorDeviceView, PairingSession, SystemStatus, TrustedMirrorDevice};
+use model::{
+    AppSnapshot, MirrorDeviceView, PairingSession, SystemStatus, TrayIconStyle,
+    TrustedMirrorDevice,
+};
 use network::SharedState;
 use rand::Rng;
 use state::{now_millis, AppState};
@@ -52,11 +55,38 @@ async fn pair_device(
     network::pair_with_device(state.inner().clone(), &device_id, code.trim()).await
 }
 
+const TRAY_ICON_ID: &str = "main-tray";
+
+fn tray_icon_image(style: TrayIconStyle) -> tauri::image::Image<'static> {
+    match style {
+        TrayIconStyle::White => tauri::include_image!("icons/tray-white.png"),
+        TrayIconStyle::Black => tauri::include_image!("icons/tray-black.png"),
+    }
+}
+
 #[tauri::command]
 async fn set_sync_enabled(state: State<'_, SharedState>, enabled: bool) -> Result<(), String> {
     let mut state = state.write().await;
     state.config.sync_enabled = enabled;
     state.save()
+}
+
+#[tauri::command]
+async fn set_tray_icon_style(
+    app: tauri::AppHandle,
+    state: State<'_, SharedState>,
+    style: TrayIconStyle,
+) -> Result<(), String> {
+    {
+        let mut state = state.write().await;
+        state.config.tray_icon_style = style;
+        state.save()?;
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ICON_ID) {
+        tray.set_icon(Some(tray_icon_image(style)))
+            .map_err(|error| format!("切换托盘图标失败：{error}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -371,10 +401,10 @@ pub fn run() {
         ))
         .setup(move |app| {
             let config_path = app.path().app_config_dir()?.join("config.json");
-            let state = Arc::new(RwLock::new(
-                AppState::load(config_path)
-                    .map_err(|error| format!("加载安全配置失败：{error}"))?,
-            ));
+            let loaded_state = AppState::load(config_path)
+                .map_err(|error| format!("加载安全配置失败：{error}"))?;
+            let initial_tray_style = loaded_state.config.tray_icon_style;
+            let state = Arc::new(RwLock::new(loaded_state));
             let clipboard = Arc::new(
                 SystemClipboard::new().map_err(|error| format!("初始化剪贴板失败：{error}"))?,
             );
@@ -385,7 +415,8 @@ pub fn run() {
             let quit = MenuItem::with_id(app, "quit", "退出 LanClip", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
             let tray_quitting = quitting_from_menu.clone();
-            TrayIconBuilder::new()
+            TrayIconBuilder::with_id(TRAY_ICON_ID)
+                .icon(tray_icon_image(initial_tray_style))
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .tooltip("LanClip 局域网剪贴板")
@@ -448,6 +479,7 @@ pub fn run() {
             cancel_pairing,
             pair_device,
             set_sync_enabled,
+            set_tray_icon_style,
             rename_device,
             unpair_device,
             clear_history,
