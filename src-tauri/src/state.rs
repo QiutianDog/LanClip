@@ -1,13 +1,25 @@
 use crate::model::{
     AppSnapshot, DiscoveredDevice, FileTransferChild, FileTransferRecord, FileTransferTaskView,
-    PairingSession, PeerView, PersistedConfig, TransferRecord, MAX_FILE_HISTORY, ONLINE_TTL_MILLIS,
+    OutgoingBatch, PairingSession, PeerView, PersistedConfig, TransferRecord, MAX_FILE_HISTORY,
+    ONLINE_TTL_MILLIS,
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::PathBuf,
+    sync::{atomic::AtomicBool, Arc},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+#[derive(Debug, Clone)]
+pub struct FileTaskHandle {
+    pub paused: Arc<AtomicBool>,
+    pub cancelled: Arc<AtomicBool>,
+    pub worker_running: Arc<AtomicBool>,
+    pub peer_id: String,
+    pub batch: OutgoingBatch,
+    pub completed_files: HashSet<usize>,
+}
 
 pub struct AppState {
     pub config_path: PathBuf,
@@ -18,6 +30,9 @@ pub struct AppState {
     pub transfers: VecDeque<TransferRecord>,
     pub file_transfers: VecDeque<FileTransferRecord>,
     pub file_tasks: HashMap<String, FileTransferTaskView>,
+    pub file_handles: HashMap<String, FileTaskHandle>,
+    pub folder_receive_roots: HashMap<(String, String, String), String>,
+    pub active_temp_keys: HashSet<String>,
     pub last_observed_hash: Option<String>,
     pub last_remote_hash: Option<String>,
 }
@@ -59,6 +74,9 @@ impl AppState {
             transfers: VecDeque::new(),
             file_transfers: VecDeque::new(),
             file_tasks: HashMap::new(),
+            file_handles: HashMap::new(),
+            folder_receive_roots: HashMap::new(),
+            active_temp_keys: HashSet::new(),
             last_observed_hash: None,
             last_remote_hash: None,
         };

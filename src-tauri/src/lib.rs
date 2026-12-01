@@ -1,5 +1,6 @@
 mod clipboard;
 mod crypto;
+mod file_transfer;
 mod mirror;
 mod model;
 mod network;

@@ -217,6 +217,25 @@ pub struct FileCancelPayload {
     pub folder_id: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct OutgoingFileSpec {
+    pub source_path: std::path::PathBuf,
+    pub file_name: String,
+    pub relative_path: Option<String>,
+    pub total_size: u64,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutgoingBatch {
+    pub batch_id: String,
+    pub name: String,
+    pub is_folder: bool,
+    pub folder_id: Option<String>,
+    pub total_bytes: u64,
+    pub files: Vec<OutgoingFileSpec>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ClipboardContent {

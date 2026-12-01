@@ -23,23 +23,36 @@ pub fn decode_key(value: &str) -> Result<[u8; 32], String> {
 }
 
 pub fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<(String, String), String> {
+    let (nonce, encrypted) = encrypt_bytes(key, plaintext)?;
+    Ok((STANDARD.encode(nonce), STANDARD.encode(encrypted)))
+}
+
+pub fn encrypt_bytes(key: &[u8; 32], plaintext: &[u8]) -> Result<([u8; 24], Vec<u8>), String> {
     let cipher = XChaCha20Poly1305::new(key.into());
     let mut nonce = [0u8; 24];
     rand::rng().fill_bytes(&mut nonce);
     let encrypted = cipher
         .encrypt(XNonce::from_slice(&nonce), plaintext)
         .map_err(|_| "加密失败".to_string())?;
-    Ok((STANDARD.encode(nonce), STANDARD.encode(encrypted)))
+    Ok((nonce, encrypted))
 }
 
 pub fn decrypt(key: &[u8; 32], nonce: &str, ciphertext: &str) -> Result<Vec<u8>, String> {
     let nonce = STANDARD.decode(nonce).map_err(|e| e.to_string())?;
     let encrypted = STANDARD.decode(ciphertext).map_err(|e| e.to_string())?;
-    if nonce.len() != 24 {
-        return Err("无效的消息随机数".into());
-    }
+    let nonce: [u8; 24] = nonce
+        .try_into()
+        .map_err(|_| "无效的消息随机数".to_string())?;
+    decrypt_bytes(key, &nonce, &encrypted)
+}
+
+pub fn decrypt_bytes(
+    key: &[u8; 32],
+    nonce: &[u8; 24],
+    ciphertext: &[u8],
+) -> Result<Vec<u8>, String> {
     XChaCha20Poly1305::new(key.into())
-        .decrypt(XNonce::from_slice(&nonce), encrypted.as_ref())
+        .decrypt(XNonce::from_slice(nonce), ciphertext)
         .map_err(|_| "消息认证失败".to_string())
 }
 
