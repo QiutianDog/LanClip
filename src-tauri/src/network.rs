@@ -166,6 +166,7 @@ async fn handle_connection(
                             last_seen: Some(now_millis()),
                             last_address: Some(remote_address.ip().to_string()),
                             last_port: Some(TRANSFER_PORT),
+                            file_transfer_enabled: false,
                         },
                     );
                     crate::secrets::store(&device_id, &encoded_key)?;
@@ -463,6 +464,7 @@ pub async fn pair_with_device(
                     last_seen: Some(now_millis()),
                     last_address: Some(target.address),
                     last_port: Some(target.port),
+                    file_transfer_enabled: false,
                 },
             );
             crate::secrets::store(&device_id, &shared_key)?;
@@ -704,6 +706,7 @@ mod tests {
             last_seen: None,
             last_address: address.map(str::to_string),
             last_port: Some(45000),
+            file_transfer_enabled: false,
         }
     }
 
