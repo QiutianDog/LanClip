@@ -1,5 +1,7 @@
 import { FormEvent, ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import "./App.css";
 
 type PairingSession = { code: string; expiresAt: number };
@@ -10,6 +12,7 @@ type Peer = {
   address?: string;
   pairedAt: number;
   lastSeen?: number;
+  fileTransferEnabled: boolean;
 };
 type DiscoveredDevice = {
   deviceId: string;
@@ -30,16 +33,55 @@ type Transfer = {
   success: boolean;
   thumbnailDataUrl?: string;
 };
+type FileTaskStatus = "transferring" | "paused" | "completed" | "failed" | "cancelled";
+type FileTransferTask = {
+  taskId: string;
+  groupId?: string;
+  name: string;
+  direction: "sent" | "received";
+  peerId: string;
+  peerName: string;
+  totalBytes: number;
+  transferredBytes: number;
+  speedBps: number;
+  status: FileTaskStatus;
+  isFolder: boolean;
+  fileCount: number;
+  completedFiles: number;
+  error?: string;
+  updatedAt: number;
+};
+type FileTransferChild = {
+  id: string;
+  name: string;
+  byteSize: number;
+  createdAt: number;
+  success: boolean;
+};
+type FileTransferRecord = {
+  id: string;
+  name: string;
+  direction: "sent" | "received";
+  peerName: string;
+  byteSize: number;
+  createdAt: number;
+  success: boolean;
+  isFolder: boolean;
+  children: FileTransferChild[];
+};
 type TrayIconStyle = "white" | "black";
 type Snapshot = {
   deviceId: string;
   deviceName: string;
   syncEnabled: boolean;
   trayIconStyle: TrayIconStyle;
+  fileReceiveDir: string;
   pairing?: PairingSession;
   peers: Peer[];
   discovered: DiscoveredDevice[];
   transfers: Transfer[];
+  fileTasks: FileTransferTask[];
+  fileTransfers: FileTransferRecord[];
 };
 type SystemStatus = {
   platform: "windows" | "macos" | "unsupported";
@@ -74,9 +116,12 @@ const demoSnapshot: Snapshot = {
   deviceName: "COURSE-STUDIO",
   syncEnabled: true,
   trayIconStyle: "white",
+  fileReceiveDir: "~/Downloads",
   peers: [],
   discovered: [],
   transfers: [],
+  fileTasks: [],
+  fileTransfers: [],
 };
 
 const isTauri = () => "__TAURI_INTERNALS__" in window;
@@ -92,6 +137,16 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
     plus: <path d="M12 5v14M5 12h14"/>,
     monitor: <><rect x="2.5" y="4" width="19" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></>,
     phone: <><rect x="7" y="2.5" width="10" height="19" rx="2"/><path d="M10 5h4M11 18.5h2"/></>,
+    folderTransfer: <><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="M12 11v5m0-5-2.5 2.5M12 11l2.5 2.5"/></>,
+    folder: <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>,
+    file: <><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/></>,
+    upload: <><path d="M12 16V4m0 0-4 4m4-4 4 4"/><path d="M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></>,
+    pause: <><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></>,
+    play: <polygon points="7 5 19 12 7 19 7 5"/>,
+    triangleRight: <polygon points="9 6 16 12 9 18" fill="currentColor" stroke="none"/>,
+    triangleDown: <polygon points="6 9 18 9 12 16" fill="currentColor" stroke="none"/>,
+    chevronRight: <path d="m9 6 6 6-6 6"/>,
+    chevronDown: <path d="m6 9 6 6 6-6"/>,
     copy: <><rect x="8" y="8" width="11" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h2"/></>,
     arrowUp: <path d="m6 15 6-6 6 6"/>,
     arrowDown: <path d="m6 9 6 6 6-6"/>,
@@ -108,7 +163,7 @@ function Icon({ name, size = 20 }: { name: string; size?: number }) {
 
 function App() {
   const [snapshot, setSnapshot] = useState<Snapshot>(demoSnapshot);
-  const [page, setPage] = useState<"overview" | "devices" | "activity" | "mirror" | "settings">("overview");
+  const [page, setPage] = useState<"overview" | "devices" | "mirror" | "files" | "activity" | "settings">("overview");
   const [busy, setBusy] = useState<string>();
   const [pairTarget, setPairTarget] = useState<DiscoveredDevice>();
   const [pairCode, setPairCode] = useState("");
@@ -125,6 +180,7 @@ function App() {
   const [mirrorMaxFps, setMirrorMaxFps] = useState(60);
   const [mirrorAudio, setMirrorAudio] = useState(true);
   const [mirrorScreenOff, setMirrorScreenOff] = useState(false);
+  const [fileDragOver, setFileDragOver] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!isTauri()) return;
@@ -163,13 +219,28 @@ function App() {
     }
   }, []);
 
+  const hasActiveFileTasks = snapshot.fileTasks.some((task) => task.status === "transferring");
+
   useEffect(() => {
     refresh();
     refreshSystem();
     refreshMirror();
-    const timer = window.setInterval(() => { refresh(); refreshMirror(); }, 1200);
-    return () => window.clearInterval(timer);
   }, [refresh, refreshSystem, refreshMirror]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => { refresh(); refreshMirror(); }, hasActiveFileTasks ? 350 : 1200);
+    return () => window.clearInterval(timer);
+  }, [refresh, refreshMirror, hasActiveFileTasks]);
+
+  useEffect(() => {
+    const prevent = (event: DragEvent) => { event.preventDefault(); };
+    window.addEventListener("dragover", prevent);
+    window.addEventListener("drop", prevent);
+    return () => {
+      window.removeEventListener("dragover", prevent);
+      window.removeEventListener("drop", prevent);
+    };
+  }, []);
 
   useEffect(() => {
     if (page !== "mirror") return;
@@ -185,7 +256,7 @@ function App() {
     return () => window.clearTimeout(timer);
   }, [error]);
 
-  const run = async (key: string, command: string, args?: Record<string, unknown>) => {
+  const run = useCallback(async (key: string, command: string, args?: Record<string, unknown>) => {
     if (!isTauri()) {
       setError("浏览器预览模式无法调用系统能力，请通过 Tauri 启动应用");
       return;
@@ -203,16 +274,53 @@ function App() {
     } finally {
       setBusy(undefined);
     }
-  };
+  }, [refresh, refreshSystem, refreshMirror, refreshMirrorDevices]);
 
   const onlineCount = snapshot.peers.filter((peer) => peer.online).length;
-  const title = { overview: "概览", devices: "设备", activity: "传输记录", mirror: "安卓投屏", settings: "设置" }[page];
+  const title = { overview: "概览", devices: "设备", mirror: "安卓投屏", files: "文件传输", activity: "传输记录", settings: "设置" }[page];
 
   const startPairing = () => run("pairing", "start_pairing").catch(() => undefined);
   const toggleSync = () => run("sync", "set_sync_enabled", { enabled: !snapshot.syncEnabled }).catch(() => undefined);
   const changeTrayIconStyle = (style: TrayIconStyle) => run("tray-icon", "set_tray_icon_style", { style }).catch(() => undefined);
   const startMirror = (deviceId?: string) => run("mirror-start", "start_mirror", { deviceId: deviceId ?? null, address: mirrorAddress.trim() || null, port: Number(mirrorPort) || 5555, control: mirrorControl, mouseMode: mirrorMouseMode, maxFps: mirrorMaxFps, audio: mirrorAudio, screenOff: mirrorScreenOff }).catch(() => undefined);
   const stopMirror = () => run("mirror-stop", "stop_mirror").catch(() => undefined);
+  const sendFilePaths = useCallback((paths: string[]) => {
+    if (!paths.length) return;
+    run("send-files", "send_files", { paths }).catch(() => undefined);
+  }, [run]);
+
+  useEffect(() => {
+    if (!isTauri() || page !== "files") {
+      setFileDragOver(false);
+      return;
+    }
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    getCurrentWebview()
+      .onDragDropEvent((event) => {
+        if (disposed) return;
+        if (event.payload.type === "enter" || event.payload.type === "over") {
+          setFileDragOver(true);
+        } else if (event.payload.type === "leave") {
+          setFileDragOver(false);
+        } else if (event.payload.type === "drop") {
+          setFileDragOver(false);
+          if (event.payload.paths.length) {
+            sendFilePaths(event.payload.paths);
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => undefined);
+    return () => {
+      disposed = true;
+      setFileDragOver(false);
+      unlisten?.();
+    };
+  }, [page, sendFilePaths]);
 
   const submitPair = async (event: FormEvent) => {
     event.preventDefault();
@@ -244,6 +352,7 @@ function App() {
           <NavButton active={page === "overview"} icon="home" label="概览" onClick={() => setPage("overview")}/>
           <NavButton active={page === "devices"} icon="devices" label="设备" badge={snapshot.peers.length || undefined} onClick={() => setPage("devices")}/>
           <NavButton active={page === "mirror"} icon="phone" label="安卓投屏" onClick={() => setPage("mirror")}/>
+          <NavButton active={page === "files"} icon="folderTransfer" label="文件传输" badge={snapshot.fileTasks.length || undefined} onClick={() => setPage("files")}/>
           <NavButton active={page === "activity"} icon="activity" label="传输记录" onClick={() => setPage("activity")}/>
           <NavButton active={page === "settings"} icon="settings" label="设置" onClick={() => setPage("settings")}/>
         </nav>
@@ -272,8 +381,25 @@ function App() {
         {page === "overview" && <Overview snapshot={snapshot} onlineCount={onlineCount} busy={busy} onToggle={toggleSync} onStartPairing={startPairing} onPair={setPairTarget} onUnpair={(id) => run(`unpair-${id}`, "unpair_device", { deviceId: id }).catch(() => undefined)} />}
         {page === "devices" && <DevicesPage snapshot={snapshot} busy={busy} onStartPairing={startPairing} onPair={setPairTarget} onUnpair={(id) => run(`unpair-${id}`, "unpair_device", { deviceId: id }).catch(() => undefined)} />}
         {page === "mirror" && <MirrorPage platform={systemStatus?.platform} status={mirrorStatus} devices={mirrorDevices} busy={busy} address={mirrorAddress} setAddress={setMirrorAddress} port={mirrorPort} setPort={setMirrorPort} control={mirrorControl} setControl={setMirrorControl} mouseMode={mirrorMouseMode} setMouseMode={setMirrorMouseMode} maxFps={mirrorMaxFps} setMaxFps={setMirrorMaxFps} audio={mirrorAudio} setAudio={setMirrorAudio} screenOff={mirrorScreenOff} setScreenOff={setMirrorScreenOff} onRefreshDevices={refreshMirrorDevices} onStart={startMirror} onStop={stopMirror} onUnbind={(id) => run(`mirror-unbind-${id}`, "unbind_mirror_device", { deviceId: id }).then(refreshMirrorDevices).catch(() => undefined)} />}
+        {page === "files" && (
+          <FileTransferPage
+            peers={snapshot.peers}
+            tasks={snapshot.fileTasks}
+            records={snapshot.fileTransfers}
+            busy={busy}
+            dragOver={fileDragOver}
+            onStartPairing={startPairing}
+            onSendPaths={sendFilePaths}
+            onTogglePeer={(deviceId, enabled) => run(`file-peer-${deviceId}`, "set_peer_file_transfer", { deviceId, enabled }).catch(() => undefined)}
+            onPauseTask={(taskId) => run(`pause-${taskId}`, "pause_file_transfer", { taskId }).catch(() => undefined)}
+            onResumeTask={(taskId) => run(`resume-${taskId}`, "resume_file_transfer", { taskId }).catch(() => undefined)}
+            onCancelTask={(taskId) => run(`cancel-${taskId}`, "cancel_file_transfer", { taskId }).catch(() => undefined)}
+            onClearHistory={() => run("clear-files", "clear_file_history").catch(() => undefined)}
+            onError={setError}
+          />
+        )}
         {page === "activity" && <ActivityPage transfers={snapshot.transfers} onClear={() => run("clear", "clear_history").catch(() => undefined)}/>}
-        {page === "settings" && <SettingsPage snapshot={snapshot} systemStatus={systemStatus} busy={busy} onToggle={toggleSync} onTrayIconStyle={changeTrayIconStyle} onRename={() => setRenameOpen(true)} onAutostart={() => run("autostart", "set_autostart", { enabled: !systemStatus?.autostartEnabled }).catch(() => undefined)} onFirewall={() => run("firewall", "repair_firewall").catch(() => undefined)}/>}
+        {page === "settings" && <SettingsPage snapshot={snapshot} systemStatus={systemStatus} busy={busy} onToggle={toggleSync} onTrayIconStyle={changeTrayIconStyle} onChangeReceiveDir={(path) => run("receive-dir", "set_file_receive_dir", { path })} onRename={() => setRenameOpen(true)} onAutostart={() => run("autostart", "set_autostart", { enabled: !systemStatus?.autostartEnabled }).catch(() => undefined)} onFirewall={() => run("firewall", "repair_firewall").catch(() => undefined)} onError={setError}/>}
       </main>
 
       {snapshot.pairing && <PairingCodeModal session={snapshot.pairing} onClose={() => run("cancel", "cancel_pairing").catch(() => undefined)}/>}
@@ -434,14 +560,369 @@ function TransferRow({ item }: { item: Transfer }) {
   return <div className={`transfer-row ${hasThumbnail ? "has-thumbnail" : ""}`}><span className={`transfer-icon ${item.direction}`}><Icon name={item.direction === "sent" ? "arrowUp" : "arrowDown"} size={18}/></span>{hasThumbnail ? <img className="transfer-thumbnail" src={item.thumbnailDataUrl} alt={item.preview}/> : <span className="content-icon"><Icon name={item.contentType === "text" ? "text" : "image"} size={18}/></span>}<div><strong>{item.preview}</strong><span>{item.direction === "sent" ? `发送至 ${item.peerName}` : `来自 ${item.peerName}`} · {formatBytes(item.byteSize)}</span></div><time>{formatTime(item.createdAt)}</time>{!item.success && <b className="failed">失败</b>}</div>;
 }
 
+function FileTransferPage({
+  peers,
+  tasks,
+  records,
+  busy,
+  dragOver,
+  onStartPairing,
+  onSendPaths,
+  onTogglePeer,
+  onPauseTask,
+  onResumeTask,
+  onCancelTask,
+  onClearHistory,
+  onError,
+}: {
+  peers: Peer[];
+  tasks: FileTransferTask[];
+  records: FileTransferRecord[];
+  busy?: string;
+  dragOver: boolean;
+  onStartPairing: () => void;
+  onSendPaths: (paths: string[]) => void;
+  onTogglePeer: (deviceId: string, enabled: boolean) => void;
+  onPauseTask: (taskId: string) => void;
+  onResumeTask: (taskId: string) => void;
+  onCancelTask: (taskId: string) => void;
+  onClearHistory: () => void;
+  onError: (message: string) => void;
+}) {
+  const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
+  const enabledOnlineCount = peers.filter((peer) => peer.fileTransferEnabled && peer.online).length;
+
+  const pickFilesOrFolders = async (directory: boolean) => {
+    if (!isTauri()) {
+      onError("浏览器预览模式无法调用本地文件选择器，请通过 Tauri 启动应用");
+      return;
+    }
+    try {
+      const selected = await openDialog({
+        directory,
+        multiple: true,
+        title: directory ? "选择要发送的文件夹" : "选择要发送的文件",
+      });
+      if (!selected) return;
+      const paths = Array.isArray(selected) ? selected : [selected];
+      onSendPaths(paths);
+    } catch (err) {
+      onError(String(err));
+    }
+  };
+
+  const toggleExpand = (id: string) => {
+    setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  return (
+    <div className="page-stack file-transfer-page">
+      <section className={`file-dropzone ${dragOver ? "drag-over" : ""}`}>
+        <div className="file-dropzone-icon">
+          <Icon name="upload" size={28} />
+        </div>
+        <div className="file-dropzone-copy">
+          <h2>拖拽文件或文件夹到此处传输</h2>
+          <p>
+            支持大文件分片与断点续传，自动端到端加密发送。
+            {enabledOnlineCount
+              ? ` 当前有 ${enabledOnlineCount} 台已开启开关的设备在线。`
+              : " 请先在下方打开至少一台在线设备的传输开关。"}
+          </p>
+        </div>
+        <div className="file-dropzone-actions">
+          <button
+            type="button"
+            className="primary-button compact"
+            disabled={busy === "send-files"}
+            onClick={() => pickFilesOrFolders(false)}
+          >
+            <Icon name="file" size={15} />
+            选择文件
+          </button>
+          <button
+            type="button"
+            className="secondary-button"
+            disabled={busy === "send-files"}
+            onClick={() => pickFilesOrFolders(true)}
+          >
+            <Icon name="folder" size={15} />
+            选择文件夹
+          </button>
+        </div>
+      </section>
+
+      {!!tasks.length && (
+        <section className="file-tasks-section">
+          <div className="section-heading">
+            <div>
+              <h2>正在传输 · {tasks.length}</h2>
+              <p>支持随时暂停、断点续传或取消未完成文件</p>
+            </div>
+          </div>
+          <div className="file-task-list">
+            {tasks.map((task) => {
+              const percent = task.totalBytes > 0
+                ? Math.min(100, Math.round((task.transferredBytes / task.totalBytes) * 100))
+                : 100;
+              const isSent = task.direction === "sent";
+              return (
+                <div className={`file-task-card ${task.status}`} key={task.taskId}>
+                  <div className="file-task-head">
+                    <span className={`transfer-icon ${task.direction}`}>
+                      <Icon name={task.direction === "sent" ? "arrowUp" : "arrowDown"} size={17} />
+                    </span>
+                    <span className="content-icon">
+                      <Icon name={task.isFolder ? "folder" : "file"} size={17} />
+                    </span>
+                    <div className="file-task-meta">
+                      <strong>
+                        <span className="file-name-text">{task.name}</span>
+                        {task.isFolder && <small className="file-count-chip">{task.completedFiles}/{task.fileCount} 个文件</small>}
+                      </strong>
+                      <span>
+                        {isSent ? `发送至 ${task.peerName}` : `来自 ${task.peerName}`}
+                        {" · "}
+                        {formatBytes(task.transferredBytes)} / {formatBytes(task.totalBytes)}
+                        {task.status === "transferring" && task.speedBps > 0 ? ` · ${formatBytes(task.speedBps)}/s` : ""}
+                        {task.status === "paused" ? " · 已暂停" : ""}
+                        {task.status === "failed" ? ` · 失败：${task.error ?? "网络中断"}` : ""}
+                      </span>
+                    </div>
+                    <div className="file-task-actions">
+                      <span className="file-task-percent">{percent}%</span>
+                      {isSent && (
+                        <>
+                          {task.status === "transferring" ? (
+                            <button
+                              type="button"
+                              className="secondary-button task-btn"
+                              onClick={() => onPauseTask(task.taskId)}
+                              title="暂停传输"
+                            >
+                              <Icon name="pause" size={13} />
+                              暂停
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              className="primary-button compact task-btn"
+                              onClick={() => onResumeTask(task.taskId)}
+                              title="继续断点续传"
+                            >
+                              <Icon name="play" size={13} />
+                              续传
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="text-button muted task-btn"
+                            onClick={() => onCancelTask(task.taskId)}
+                            title="取消传输"
+                          >
+                            取消
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <div className="file-progress-track" aria-hidden="true">
+                    <i style={{ width: `${percent}%` }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      <section>
+        <div className="section-heading">
+          <div>
+            <h2>接收设备 · {peers.length}</h2>
+            <p>只有打开右侧开关的在线设备才会收到拖拽发送的文件（默认全部关闭）</p>
+          </div>
+        </div>
+        {peers.length ? (
+          <div className="device-grid file-device-grid">
+            {peers.map((peer) => (
+              <article className="peer-card" key={peer.deviceId}>
+                <div className="peer-top">
+                  <span className="device-icon large">
+                    <Icon name="monitor" size={24} />
+                    <i className={peer.online ? "online" : ""} />
+                  </span>
+                </div>
+                <h3>{peer.deviceName}</h3>
+                <p>{peer.online ? peer.address : "当前离线"}</p>
+                <div className="peer-state">
+                  <span className={peer.online ? "online" : ""}>
+                    <i />
+                    {peer.online ? "在线 · 自动同步" : "离线"}
+                  </span>
+                  <div className="peer-state-right">
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={peer.fileTransferEnabled}
+                      aria-label={`允许向 ${peer.deviceName} 发送拖拽文件`}
+                      className={`ios-switch ${peer.fileTransferEnabled ? "on" : ""}`}
+                      disabled={busy === `file-peer-${peer.deviceId}`}
+                      onClick={() => onTogglePeer(peer.deviceId, !peer.fileTransferEnabled)}
+                    >
+                      <i />
+                    </button>
+                    <Icon name="lock" size={15} />
+                  </div>
+                </div>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <EmptyDevices onStart={onStartPairing} />
+        )}
+      </section>
+
+      <section className="file-history-section">
+        <div className="section-heading">
+          <div>
+            <h2>传输记录</h2>
+            <p>仅保存在内存中，最多记录 30 条（文件夹计 1 条），不与剪贴板记录共享</p>
+          </div>
+          {!!records.length && (
+            <button type="button" className="text-button muted" onClick={onClearHistory}>
+              清空记录
+            </button>
+          )}
+        </div>
+        {records.length ? (
+          <div className="transfer-list full">
+            {records.map((record) => {
+              const expanded = !!expandedIds[record.id];
+              return (
+                <div className="file-history-group" key={record.id}>
+                  <div className={`transfer-row file-record-row ${record.isFolder ? "is-folder" : ""}`}>
+                    {record.isFolder ? (
+                      <button
+                        type="button"
+                        className="folder-expand-btn"
+                        aria-expanded={expanded}
+                        aria-label={expanded ? "收起文件夹明细" : "展开文件夹明细"}
+                        onClick={() => toggleExpand(record.id)}
+                      >
+                        <Icon name={expanded ? "triangleDown" : "triangleRight"} size={14} />
+                      </button>
+                    ) : (
+                      <span className="folder-expand-spacer" aria-hidden="true" />
+                    )}
+                    <span className={`transfer-icon ${record.direction}`}>
+                      <Icon name={record.direction === "sent" ? "arrowUp" : "arrowDown"} size={18} />
+                    </span>
+                    <span className="content-icon">
+                      <Icon name={record.isFolder ? "folder" : "file"} size={18} />
+                    </span>
+                    <div>
+                      <strong>
+                        <span className="file-name-text">{record.name}</span>
+                        {record.isFolder && <small className="file-count-chip">{record.children.length} 个文件</small>}
+                      </strong>
+                      <span>
+                        {record.direction === "sent" ? `发送至 ${record.peerName}` : `来自 ${record.peerName}`} · {formatBytes(record.byteSize)}
+                      </span>
+                    </div>
+                    <time>{formatTime(record.createdAt)}</time>
+                    {!record.success && <b className="failed">失败</b>}
+                  </div>
+                  {record.isFolder && expanded && (
+                    <div className="folder-children-list">
+                      {record.children.map((child) => (
+                        <div className="folder-child-row" key={child.id}>
+                          <span className="content-icon small">
+                            <Icon name="file" size={14} />
+                          </span>
+                          <div>
+                            <strong>{child.name}</strong>
+                            <span>{formatBytes(child.byteSize)}</span>
+                          </div>
+                          <time>{formatTime(child.createdAt)}</time>
+                          {!child.success && <b className="failed">失败</b>}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="quiet-empty">
+            <Icon name="folderTransfer" size={22} />
+            <span>拖拽文件或文件夹完成传输后，记录会出现在这里</span>
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
 function ActivityPage({ transfers, onClear }: { transfers: Transfer[]; onClear: () => void }) {
   return <div className="page-stack"><div className="section-heading"><div><h2>本次运行的传输</h2><p>退出应用后自动清空，不在磁盘保存内容记录</p></div>{!!transfers.length && <button className="text-button muted" onClick={onClear}>清空记录</button>}</div>{transfers.length ? <div className="transfer-list full">{transfers.map((item) => <TransferRow key={item.id} item={item}/>)}</div> : <div className="large-empty"><span><Icon name="activity" size={30}/></span><h3>还没有传输记录</h3><p>复制文字或截图后，LanClip 会自动将它发送给在线的可信设备。</p></div>}</div>;
 }
 
-function SettingsPage({ snapshot, systemStatus, busy, onToggle, onTrayIconStyle, onRename, onAutostart, onFirewall }: { snapshot: Snapshot; systemStatus?: SystemStatus; busy?: string; onToggle: () => void; onTrayIconStyle: (style: TrayIconStyle) => void; onRename: () => void; onAutostart: () => void; onFirewall: () => void }) {
+function SettingsPage({ snapshot, systemStatus, busy, onToggle, onTrayIconStyle, onChangeReceiveDir, onRename, onAutostart, onFirewall, onError }: { snapshot: Snapshot; systemStatus?: SystemStatus; busy?: string; onToggle: () => void; onTrayIconStyle: (style: TrayIconStyle) => void; onChangeReceiveDir: (path: string) => Promise<void>; onRename: () => void; onAutostart: () => void; onFirewall: () => void; onError: (message: string) => void }) {
   const platform = systemStatus?.platform ?? "windows";
   const isMac = platform === "macos";
   const autostartLabel = systemStatus ? (systemStatus.autostartEnabled ? "已开启" : "已关闭") : "检测中";
+  const [dirEditing, setDirEditing] = useState(false);
+  const [dirDraft, setDirDraft] = useState(snapshot.fileReceiveDir);
+  const dirInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!dirEditing) {
+      setDirDraft(snapshot.fileReceiveDir);
+    }
+  }, [snapshot.fileReceiveDir, dirEditing]);
+
+  const startEditDir = () => {
+    setDirDraft(snapshot.fileReceiveDir);
+    setDirEditing(true);
+    window.setTimeout(() => dirInputRef.current?.focus(), 0);
+  };
+
+  const cancelEditDir = () => {
+    setDirDraft(snapshot.fileReceiveDir);
+    setDirEditing(false);
+  };
+
+  const saveEditDir = async () => {
+    try {
+      await onChangeReceiveDir(dirDraft);
+      setDirEditing(false);
+    } catch {
+      /* toast handled by run */
+    }
+  };
+
+  const browseReceiveDir = async () => {
+    if (!isTauri()) {
+      onError("浏览器预览模式无法调用本地目录选择框，请通过 Tauri 启动应用");
+      return;
+    }
+    try {
+      const selected = await openDialog({
+        directory: true,
+        multiple: false,
+        defaultPath: snapshot.fileReceiveDir || undefined,
+        title: "选择文件传输接收目录",
+      });
+      if (!selected || Array.isArray(selected)) return;
+      await onChangeReceiveDir(selected);
+      setDirEditing(false);
+    } catch (err) {
+      onError(String(err));
+    }
+  };
+
   return (
     <div className="settings-layout">
       <section className="settings-card">
@@ -463,6 +944,71 @@ function SettingsPage({ snapshot, systemStatus, busy, onToggle, onTrayIconStyle,
         </SettingRow>
         <SettingRow title="托盘图标设置" detail="选择托盘展示的图标样式">
           <TrayIconSelect value={snapshot.trayIconStyle ?? "white"} disabled={busy === "tray-icon"} onChange={onTrayIconStyle} />
+        </SettingRow>
+        <SettingRow title="文件传输接收目录" detail="收到大文件或文件夹时默认保存到此路径">
+          <div className="receive-dir-control">
+            <div className={`receive-dir-input-wrap ${dirEditing ? "editing" : ""}`}>
+              <input
+                ref={dirInputRef}
+                type="text"
+                className="receive-dir-input"
+                value={dirEditing ? dirDraft : snapshot.fileReceiveDir}
+                readOnly={!dirEditing}
+                aria-label="文件传输接收目录"
+                onChange={(event) => setDirDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (!dirEditing) return;
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    if (!dirDraft.trim() || busy === "receive-dir") return;
+                    saveEditDir();
+                  } else if (event.key === "Escape") {
+                    event.preventDefault();
+                    cancelEditDir();
+                  }
+                }}
+              />
+              <button
+                type="button"
+                className="dir-folder-button"
+                title="浏览选择文件夹"
+                aria-label="浏览选择文件夹"
+                disabled={busy === "receive-dir"}
+                onClick={browseReceiveDir}
+              >
+                <Icon name="folder" size={15} />
+              </button>
+            </div>
+            {dirEditing ? (
+              <>
+                <button
+                  type="button"
+                  className="primary-button compact dir-action-btn"
+                  disabled={!dirDraft.trim() || busy === "receive-dir"}
+                  onClick={saveEditDir}
+                >
+                  保存
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button dir-action-btn"
+                  disabled={busy === "receive-dir"}
+                  onClick={cancelEditDir}
+                >
+                  取消
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                className="secondary-button dir-action-btn"
+                disabled={busy === "receive-dir"}
+                onClick={startEditDir}
+              >
+                编辑
+              </button>
+            )}
+          </div>
         </SettingRow>
       </section>
       <section className="settings-card">
@@ -588,7 +1134,12 @@ function EnterCodeModal({ target, code, setCode, busy, onClose, onSubmit }: { ta
 
 function RenameModal({ value, setValue, busy, onClose, onSubmit }: { value: string; setValue: (v: string) => void; busy: boolean; onClose: () => void; onSubmit: (e: FormEvent) => void }) { return <Modal onClose={onClose}><button className="modal-close" onClick={onClose}><Icon name="close"/></button><span className="modal-icon"><Icon name="monitor" size={27}/></span><h2>重命名本机</h2><p>这个名称会显示在同一局域网内其他 LanClip 设备上。</p><form onSubmit={onSubmit}><input className="name-input" autoFocus maxLength={40} value={value} onChange={(e) => setValue(e.target.value)} /><button className="primary-button modal-submit" disabled={!value.trim() || busy}>{busy ? "正在保存…" : "保存名称"}</button></form></Modal>; }
 
-function formatBytes(bytes: number) { if (bytes < 1024) return `${bytes} B`; if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`; return `${(bytes / 1024 / 1024).toFixed(1)} MB`; }
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+  return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
 function formatTime(timestamp: number) { return new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit" }).format(timestamp); }
 
 export default App;

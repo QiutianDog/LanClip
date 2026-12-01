@@ -166,6 +166,7 @@ async fn handle_connection(
                             last_seen: Some(now_millis()),
                             last_address: Some(remote_address.ip().to_string()),
                             last_port: Some(TRANSFER_PORT),
+                            file_transfer_enabled: false,
                         },
                     );
                     crate::secrets::store(&device_id, &encoded_key)?;
@@ -300,6 +301,29 @@ async fn handle_connection(
             write_frame(&mut stream, &WireMessage::Ack)
                 .await
                 .map_err(|e| e.to_string())?;
+        }
+        WireMessage::FileOffer {
+            device_id,
+            nonce,
+            ciphertext,
+        } => {
+            crate::file_transfer::handle_file_offer(
+                stream,
+                remote_address,
+                state,
+                device_id,
+                nonce,
+                ciphertext,
+            )
+            .await?;
+        }
+        WireMessage::FileCancel {
+            device_id,
+            nonce,
+            ciphertext,
+        } => {
+            crate::file_transfer::handle_file_cancel(stream, state, device_id, nonce, ciphertext)
+                .await?;
         }
         _ => {
             write_frame(
@@ -463,6 +487,7 @@ pub async fn pair_with_device(
                     last_seen: Some(now_millis()),
                     last_address: Some(target.address),
                     last_port: Some(target.port),
+                    file_transfer_enabled: false,
                 },
             );
             crate::secrets::store(&device_id, &shared_key)?;
@@ -587,7 +612,7 @@ async fn clipboard_monitor(state: SharedState, clipboard: Arc<SystemClipboard>) 
     }
 }
 
-fn resolve_peer_endpoint(
+pub(crate) fn resolve_peer_endpoint(
     peer: &TrustedPeer,
     discovered: Option<&DiscoveredDevice>,
 ) -> Option<(String, u16)> {
@@ -600,7 +625,7 @@ fn resolve_peer_endpoint(
     ))
 }
 
-fn remember_peer_endpoint(
+pub(crate) fn remember_peer_endpoint(
     state: &mut AppState,
     device_id: &str,
     device_name: &str,
@@ -665,7 +690,7 @@ async fn send_content(
     }
 }
 
-async fn read_frame(stream: &mut TcpStream) -> io::Result<WireMessage> {
+pub(crate) async fn read_frame(stream: &mut TcpStream) -> io::Result<WireMessage> {
     let length = stream.read_u32().await? as usize;
     if length == 0 || length > MAX_FRAME_BYTES {
         return Err(io::Error::new(
@@ -678,7 +703,7 @@ async fn read_frame(stream: &mut TcpStream) -> io::Result<WireMessage> {
     serde_json::from_slice(&payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-async fn write_frame(stream: &mut TcpStream, message: &WireMessage) -> io::Result<()> {
+pub(crate) async fn write_frame(stream: &mut TcpStream, message: &WireMessage) -> io::Result<()> {
     let payload =
         serde_json::to_vec(message).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if payload.len() > MAX_FRAME_BYTES {
@@ -704,6 +729,7 @@ mod tests {
             last_seen: None,
             last_address: address.map(str::to_string),
             last_port: Some(45000),
+            file_transfer_enabled: false,
         }
     }
 

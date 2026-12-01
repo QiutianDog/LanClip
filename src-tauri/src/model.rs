@@ -5,6 +5,9 @@ pub const DISCOVERY_PORT: u16 = 44777;
 pub const TRANSFER_PORT: u16 = 44778;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const ONLINE_TTL_MILLIS: u64 = 8_000;
+pub const FILE_CHUNK_SIZE: usize = 1024 * 1024;
+pub const MAX_FILE_HISTORY: usize = 30;
+pub const FILE_TMP_DIR_NAME: &str = ".lanclip-tmp";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +25,8 @@ pub struct PersistedConfig {
     pub sync_enabled: bool,
     #[serde(default)]
     pub tray_icon_style: TrayIconStyle,
+    #[serde(default)]
+    pub file_receive_dir: Option<String>,
     pub peers: HashMap<String, TrustedPeer>,
     #[serde(default)]
     pub mirror_devices: HashMap<String, TrustedMirrorDevice>,
@@ -37,6 +42,7 @@ impl PersistedConfig {
             device_name: computer,
             sync_enabled: true,
             tray_icon_style: TrayIconStyle::White,
+            file_receive_dir: None,
             peers: HashMap::new(),
             mirror_devices: HashMap::new(),
         }
@@ -68,6 +74,8 @@ pub struct TrustedPeer {
     pub last_address: Option<String>,
     #[serde(default)]
     pub last_port: Option<u16>,
+    #[serde(default)]
+    pub file_transfer_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -101,6 +109,131 @@ pub struct TransferRecord {
     pub success: bool,
     #[serde(default)]
     pub thumbnail_data_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FileTaskStatus {
+    Transferring,
+    Paused,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferTaskView {
+    pub task_id: String,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    pub name: String,
+    pub direction: String,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub total_bytes: u64,
+    pub transferred_bytes: u64,
+    pub speed_bps: u64,
+    pub status: FileTaskStatus,
+    #[serde(default)]
+    pub is_folder: bool,
+    #[serde(default)]
+    pub file_count: usize,
+    #[serde(default)]
+    pub completed_files: usize,
+    #[serde(default)]
+    pub error: Option<String>,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferChild {
+    pub id: String,
+    pub name: String,
+    pub byte_size: u64,
+    pub created_at: u64,
+    pub success: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileTransferRecord {
+    pub id: String,
+    #[serde(default, skip_serializing)]
+    pub group_key: Option<String>,
+    pub name: String,
+    pub direction: String,
+    pub peer_name: String,
+    pub byte_size: u64,
+    pub created_at: u64,
+    pub success: bool,
+    pub is_folder: bool,
+    #[serde(default)]
+    pub children: Vec<FileTransferChild>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOfferMetadata {
+    pub transfer_id: String,
+    pub fingerprint: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub folder_name: Option<String>,
+    #[serde(default)]
+    pub folder_file_count: Option<usize>,
+    #[serde(default)]
+    pub folder_total_bytes: Option<u64>,
+    pub total_size: u64,
+    pub chunk_size: u32,
+    pub total_chunks: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileOfferAck {
+    pub accept: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub received_chunks: Vec<u32>,
+    #[serde(default)]
+    pub completed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCancelPayload {
+    pub fingerprint: String,
+    pub file_name: String,
+    #[serde(default)]
+    pub relative_path: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutgoingFileSpec {
+    pub source_path: std::path::PathBuf,
+    pub file_name: String,
+    pub relative_path: Option<String>,
+    pub total_size: u64,
+    pub fingerprint: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutgoingBatch {
+    pub batch_id: String,
+    pub name: String,
+    pub is_folder: bool,
+    pub folder_id: Option<String>,
+    pub total_bytes: u64,
+    pub files: Vec<OutgoingFileSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,6 +312,20 @@ pub enum WireMessage {
         nonce: String,
         ciphertext: String,
     },
+    FileOffer {
+        device_id: String,
+        nonce: String,
+        ciphertext: String,
+    },
+    FileOfferAck {
+        nonce: String,
+        ciphertext: String,
+    },
+    FileCancel {
+        device_id: String,
+        nonce: String,
+        ciphertext: String,
+    },
     Ack,
     Error {
         reason: String,
@@ -192,10 +339,13 @@ pub struct AppSnapshot {
     pub device_name: String,
     pub sync_enabled: bool,
     pub tray_icon_style: TrayIconStyle,
+    pub file_receive_dir: String,
     pub pairing: Option<PairingSession>,
     pub peers: Vec<PeerView>,
     pub discovered: Vec<DiscoveredDevice>,
     pub transfers: Vec<TransferRecord>,
+    pub file_tasks: Vec<FileTransferTaskView>,
+    pub file_transfers: Vec<FileTransferRecord>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -230,6 +380,7 @@ pub struct PeerView {
     pub address: Option<String>,
     pub paired_at: u64,
     pub last_seen: Option<u64>,
+    pub file_transfer_enabled: bool,
 }
 
 #[cfg(test)]
@@ -261,6 +412,7 @@ mod tests {
             last_seen: None,
             last_address: None,
             last_port: None,
+            file_transfer_enabled: false,
         };
         let json = serde_json::to_string(&peer).unwrap();
         assert!(!json.contains("must-not-leak"));
@@ -287,5 +439,26 @@ mod tests {
         assert!(json.contains(r#""trayIconStyle":"black""#));
         let decoded: PersistedConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded.tray_icon_style, TrayIconStyle::Black);
+    }
+
+    #[test]
+    fn file_transfer_defaults_are_disabled_and_backward_compatible() {
+        let peer_json = r#"{
+            "deviceId":"peer-1",
+            "deviceName":"旧设备",
+            "pairedAt":1,
+            "lastSeen":null
+        }"#;
+        let peer: TrustedPeer = serde_json::from_str(peer_json).unwrap();
+        assert!(!peer.file_transfer_enabled);
+
+        let config_json = r#"{
+            "deviceId":"dev-1",
+            "deviceName":"主机",
+            "syncEnabled":true,
+            "peers":{}
+        }"#;
+        let config: PersistedConfig = serde_json::from_str(config_json).unwrap();
+        assert_eq!(config.file_receive_dir, None);
     }
 }

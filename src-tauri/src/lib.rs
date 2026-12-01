@@ -1,5 +1,6 @@
 mod clipboard;
 mod crypto;
+mod file_transfer;
 mod mirror;
 mod model;
 mod network;
@@ -111,6 +112,93 @@ async fn unpair_device(state: State<'_, SharedState>, device_id: String) -> Resu
 #[tauri::command]
 async fn clear_history(state: State<'_, SharedState>) -> Result<(), String> {
     state.write().await.transfers.clear();
+    Ok(())
+}
+
+#[tauri::command]
+async fn set_peer_file_transfer(
+    state: State<'_, SharedState>,
+    device_id: String,
+    enabled: bool,
+) -> Result<(), String> {
+    let mut state = state.write().await;
+    let peer = state
+        .config
+        .peers
+        .get_mut(&device_id)
+        .ok_or_else(|| "未找到该配对设备".to_string())?;
+    peer.file_transfer_enabled = enabled;
+    state.save()
+}
+
+#[tauri::command]
+async fn set_file_receive_dir(state: State<'_, SharedState>, path: String) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("接收目录不能为空".into());
+    }
+    let dir = std::path::PathBuf::from(trimmed);
+    if !dir.is_absolute() {
+        return Err("请输入完整的绝对路径".into());
+    }
+    let dir_clone = dir.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir_clone)
+            .map_err(|e| format!("无法创建或访问该目录：{e}"))?;
+        if !dir_clone.is_dir() {
+            return Err("指定路径不是有效文件夹".into());
+        }
+        let probe = dir_clone.join(format!(".lanclip-write-probe-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&probe, b"")
+            .map_err(|e| format!("接收目录不可写：{e}"))?;
+        let _ = std::fs::remove_file(probe);
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    let mut state = state.write().await;
+    state.config.file_receive_dir = Some(dir.to_string_lossy().into_owned());
+    state.save()
+}
+
+#[tauri::command]
+async fn send_files(state: State<'_, SharedState>, paths: Vec<String>) -> Result<(), String> {
+    let path_bufs = paths
+        .into_iter()
+        .filter(|p| !p.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .collect();
+    file_transfer::start_send_batches(state.inner().clone(), path_bufs).await
+}
+
+#[tauri::command]
+async fn pause_file_transfer(
+    state: State<'_, SharedState>,
+    task_id: String,
+) -> Result<(), String> {
+    file_transfer::pause_task(state.inner().clone(), &task_id).await
+}
+
+#[tauri::command]
+async fn resume_file_transfer(
+    state: State<'_, SharedState>,
+    task_id: String,
+) -> Result<(), String> {
+    file_transfer::resume_task(state.inner().clone(), &task_id).await
+}
+
+#[tauri::command]
+async fn cancel_file_transfer(
+    state: State<'_, SharedState>,
+    task_id: String,
+) -> Result<(), String> {
+    file_transfer::cancel_task(state.inner().clone(), &task_id).await
+}
+
+#[tauri::command]
+async fn clear_file_history(state: State<'_, SharedState>) -> Result<(), String> {
+    state.write().await.clear_file_history();
     Ok(())
 }
 
@@ -395,14 +483,23 @@ pub fn run() {
 
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
         ))
         .setup(move |app| {
             let config_path = app.path().app_config_dir()?.join("config.json");
-            let loaded_state = AppState::load(config_path)
+            let default_download_dir = app
+                .path()
+                .download_dir()
+                .unwrap_or_else(|_| state::resolve_system_download_dir());
+            let loaded_state = AppState::load_with_download_dir(config_path, default_download_dir)
                 .map_err(|error| format!("加载安全配置失败：{error}"))?;
+            let receive_dir_for_cleanup = loaded_state.resolved_file_receive_dir();
+            tauri::async_runtime::spawn_blocking(move || {
+                file_transfer::cleanup_stale_temp_files(&receive_dir_for_cleanup);
+            });
             let initial_tray_style = loaded_state.config.tray_icon_style;
             let state = Arc::new(RwLock::new(loaded_state));
             let clipboard = Arc::new(
@@ -483,6 +580,13 @@ pub fn run() {
             rename_device,
             unpair_device,
             clear_history,
+            set_peer_file_transfer,
+            set_file_receive_dir,
+            send_files,
+            pause_file_transfer,
+            resume_file_transfer,
+            cancel_file_transfer,
+            clear_file_history,
             get_system_status,
             set_autostart,
             repair_firewall,
