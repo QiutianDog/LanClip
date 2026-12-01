@@ -302,6 +302,29 @@ async fn handle_connection(
                 .await
                 .map_err(|e| e.to_string())?;
         }
+        WireMessage::FileOffer {
+            device_id,
+            nonce,
+            ciphertext,
+        } => {
+            crate::file_transfer::handle_file_offer(
+                stream,
+                remote_address,
+                state,
+                device_id,
+                nonce,
+                ciphertext,
+            )
+            .await?;
+        }
+        WireMessage::FileCancel {
+            device_id,
+            nonce,
+            ciphertext,
+        } => {
+            crate::file_transfer::handle_file_cancel(stream, state, device_id, nonce, ciphertext)
+                .await?;
+        }
         _ => {
             write_frame(
                 &mut stream,

@@ -52,6 +52,7 @@ pub fn resolve_system_download_dir() -> PathBuf {
 }
 
 impl AppState {
+    #[cfg(test)]
     pub fn load(config_path: PathBuf) -> Result<Self, String> {
         Self::load_with_download_dir(config_path, resolve_system_download_dir())
     }
