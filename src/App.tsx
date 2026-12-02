@@ -75,6 +75,7 @@ type Snapshot = {
   deviceName: string;
   syncEnabled: boolean;
   trayIconStyle: TrayIconStyle;
+  maxImageBytes: number;
   fileReceiveDir: string;
   pairing?: PairingSession;
   peers: Peer[];
@@ -110,12 +111,15 @@ type MirrorDevice = {
 type MirrorMouseMode = "sdk" | "uhid";
 
 const APP_VERSION = "0.2.3";
+const DEFAULT_MAX_IMAGE_BYTES = 3840 * 2160 * 4;
+const MAX_CONFIGURABLE_IMAGE_BYTES = 512 * 1024 * 1024;
 
 const demoSnapshot: Snapshot = {
   deviceId: "preview-device",
   deviceName: "COURSE-STUDIO",
   syncEnabled: true,
   trayIconStyle: "white",
+  maxImageBytes: DEFAULT_MAX_IMAGE_BYTES,
   fileReceiveDir: "~/Downloads",
   peers: [],
   discovered: [],
@@ -399,7 +403,7 @@ function App() {
           />
         )}
         {page === "activity" && <ActivityPage transfers={snapshot.transfers} onClear={() => run("clear", "clear_history").catch(() => undefined)}/>}
-        {page === "settings" && <SettingsPage snapshot={snapshot} systemStatus={systemStatus} busy={busy} onToggle={toggleSync} onTrayIconStyle={changeTrayIconStyle} onChangeReceiveDir={(path) => run("receive-dir", "set_file_receive_dir", { path })} onRename={() => setRenameOpen(true)} onAutostart={() => run("autostart", "set_autostart", { enabled: !systemStatus?.autostartEnabled }).catch(() => undefined)} onFirewall={() => run("firewall", "repair_firewall").catch(() => undefined)} onError={setError}/>}
+        {page === "settings" && <SettingsPage snapshot={snapshot} systemStatus={systemStatus} busy={busy} onToggle={toggleSync} onTrayIconStyle={changeTrayIconStyle} onChangeMaxImageBytes={(maxImageBytes) => run("max-image-bytes", "set_max_image_bytes", { maxImageBytes })} onChangeReceiveDir={(path) => run("receive-dir", "set_file_receive_dir", { path })} onRename={() => setRenameOpen(true)} onAutostart={() => run("autostart", "set_autostart", { enabled: !systemStatus?.autostartEnabled }).catch(() => undefined)} onFirewall={() => run("firewall", "repair_firewall").catch(() => undefined)} onError={setError}/>}
       </main>
 
       {snapshot.pairing && <PairingCodeModal session={snapshot.pairing} onClose={() => run("cancel", "cancel_pairing").catch(() => undefined)}/>}
@@ -869,19 +873,65 @@ function ActivityPage({ transfers, onClear }: { transfers: Transfer[]; onClear: 
   return <div className="page-stack"><div className="section-heading"><div><h2>本次运行的传输</h2><p>退出应用后自动清空，不在磁盘保存内容记录</p></div>{!!transfers.length && <button className="text-button muted" onClick={onClear}>清空记录</button>}</div>{transfers.length ? <div className="transfer-list full">{transfers.map((item) => <TransferRow key={item.id} item={item}/>)}</div> : <div className="large-empty"><span><Icon name="activity" size={30}/></span><h3>还没有传输记录</h3><p>复制文字或截图后，LanClip 会自动将它发送给在线的可信设备。</p></div>}</div>;
 }
 
-function SettingsPage({ snapshot, systemStatus, busy, onToggle, onTrayIconStyle, onChangeReceiveDir, onRename, onAutostart, onFirewall, onError }: { snapshot: Snapshot; systemStatus?: SystemStatus; busy?: string; onToggle: () => void; onTrayIconStyle: (style: TrayIconStyle) => void; onChangeReceiveDir: (path: string) => Promise<void>; onRename: () => void; onAutostart: () => void; onFirewall: () => void; onError: (message: string) => void }) {
+function SettingsPage({ snapshot, systemStatus, busy, onToggle, onTrayIconStyle, onChangeMaxImageBytes, onChangeReceiveDir, onRename, onAutostart, onFirewall, onError }: { snapshot: Snapshot; systemStatus?: SystemStatus; busy?: string; onToggle: () => void; onTrayIconStyle: (style: TrayIconStyle) => void; onChangeMaxImageBytes: (bytes: number) => Promise<void>; onChangeReceiveDir: (path: string) => Promise<void>; onRename: () => void; onAutostart: () => void; onFirewall: () => void; onError: (message: string) => void }) {
   const platform = systemStatus?.platform ?? "windows";
   const isMac = platform === "macos";
   const autostartLabel = systemStatus ? (systemStatus.autostartEnabled ? "已开启" : "已关闭") : "检测中";
+  const currentMaxImageBytes = snapshot.maxImageBytes > 0 ? snapshot.maxImageBytes : DEFAULT_MAX_IMAGE_BYTES;
+  const [imageLimitEditing, setImageLimitEditing] = useState(false);
+  const [imageLimitDraft, setImageLimitDraft] = useState(String(currentMaxImageBytes));
+  const imageLimitInputRef = useRef<HTMLInputElement>(null);
   const [dirEditing, setDirEditing] = useState(false);
   const [dirDraft, setDirDraft] = useState(snapshot.fileReceiveDir);
   const dirInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!imageLimitEditing) {
+      setImageLimitDraft(String(currentMaxImageBytes));
+    }
+  }, [currentMaxImageBytes, imageLimitEditing]);
 
   useEffect(() => {
     if (!dirEditing) {
       setDirDraft(snapshot.fileReceiveDir);
     }
   }, [snapshot.fileReceiveDir, dirEditing]);
+
+  const startEditImageLimit = () => {
+    setImageLimitDraft(String(currentMaxImageBytes));
+    setImageLimitEditing(true);
+    window.setTimeout(() => {
+      imageLimitInputRef.current?.focus();
+      imageLimitInputRef.current?.select();
+    }, 0);
+  };
+
+  const cancelEditImageLimit = () => {
+    setImageLimitDraft(String(currentMaxImageBytes));
+    setImageLimitEditing(false);
+  };
+
+  const normalizeImageLimitDraft = () => {
+    const parsed = parseImageLimitToBytes(imageLimitDraft);
+    if (parsed.ok) {
+      setImageLimitDraft(String(parsed.bytes));
+    }
+  };
+
+  const saveEditImageLimit = async () => {
+    const parsed = parseImageLimitToBytes(imageLimitDraft);
+    if (!parsed.ok) {
+      onError(parsed.error);
+      return;
+    }
+    setImageLimitDraft(String(parsed.bytes));
+    try {
+      await onChangeMaxImageBytes(parsed.bytes);
+      setImageLimitEditing(false);
+    } catch {
+      /* toast handled by run */
+    }
+  };
 
   const startEditDir = () => {
     setDirDraft(snapshot.fileReceiveDir);
@@ -939,8 +989,77 @@ function SettingsPage({ snapshot, systemStatus, busy, onToggle, onTrayIconStyle,
         <SettingRow title="关闭窗口行为" detail={`关闭主窗口后继续在${isMac ? "菜单栏" : "系统托盘"}同步`}>
           <span className="health-badge ok"><i/>已启用</span>
         </SettingRow>
-        <SettingRow title="图片大小限制" detail="超过限制的图片不会发送">
-          <span className="setting-value">20 MB</span>
+        <SettingRow
+          title="图片大小限制"
+          detail={imageLimitEditing ? "默认单位 B，支持输入 1KB、1M 等自动换算" : "超过限制的图片不会发送（默认标准 4K 截屏）"}
+        >
+          {imageLimitEditing ? (
+            <div className="image-limit-control">
+              <div className="image-limit-input-wrap editing">
+                <input
+                  ref={imageLimitInputRef}
+                  type="text"
+                  className="image-limit-input"
+                  value={imageLimitDraft}
+                  placeholder="如 33177600 或 10M"
+                  aria-label="图片大小限制（字节或带单位）"
+                  onChange={(event) => setImageLimitDraft(event.target.value)}
+                  onBlur={normalizeImageLimitDraft}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter") {
+                      event.preventDefault();
+                      if (!imageLimitDraft.trim() || busy === "max-image-bytes") return;
+                      saveEditImageLimit();
+                    } else if (event.key === "Escape") {
+                      event.preventDefault();
+                      cancelEditImageLimit();
+                    }
+                  }}
+                />
+                <span className="image-limit-unit" aria-hidden="true">B</span>
+              </div>
+              <button
+                type="button"
+                className="primary-button compact dir-action-btn"
+                disabled={!imageLimitDraft.trim() || busy === "max-image-bytes"}
+                onClick={saveEditImageLimit}
+              >
+                保存
+              </button>
+              <button
+                type="button"
+                className="secondary-button dir-action-btn"
+                disabled={busy === "max-image-bytes" || imageLimitDraft.trim() === String(DEFAULT_MAX_IMAGE_BYTES)}
+                title="恢复标准 4K 截屏默认大小"
+                onClick={() => setImageLimitDraft(String(DEFAULT_MAX_IMAGE_BYTES))}
+              >
+                默认
+              </button>
+              <button
+                type="button"
+                className="secondary-button dir-action-btn"
+                disabled={busy === "max-image-bytes"}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={cancelEditImageLimit}
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <div className="setting-action">
+              <span className="setting-value" title={`${currentMaxImageBytes} B`}>
+                {formatImageLimitMb(currentMaxImageBytes)}
+              </span>
+              <button
+                type="button"
+                className="secondary-button dir-action-btn"
+                disabled={busy === "max-image-bytes"}
+                onClick={startEditImageLimit}
+              >
+                编辑
+              </button>
+            </div>
+          )}
         </SettingRow>
         <SettingRow title="托盘图标设置" detail="选择托盘展示的图标样式">
           <TrayIconSelect value={snapshot.trayIconStyle ?? "white"} disabled={busy === "tray-icon"} onChange={onTrayIconStyle} />
@@ -1133,6 +1252,47 @@ function EnterCodeModal({ target, code, setCode, busy, onClose, onSubmit }: { ta
 }
 
 function RenameModal({ value, setValue, busy, onClose, onSubmit }: { value: string; setValue: (v: string) => void; busy: boolean; onClose: () => void; onSubmit: (e: FormEvent) => void }) { return <Modal onClose={onClose}><button className="modal-close" onClick={onClose}><Icon name="close"/></button><span className="modal-icon"><Icon name="monitor" size={27}/></span><h2>重命名本机</h2><p>这个名称会显示在同一局域网内其他 LanClip 设备上。</p><form onSubmit={onSubmit}><input className="name-input" autoFocus maxLength={40} value={value} onChange={(e) => setValue(e.target.value)} /><button className="primary-button modal-submit" disabled={!value.trim() || busy}>{busy ? "正在保存…" : "保存名称"}</button></form></Modal>; }
+
+function parseImageLimitToBytes(raw: string): { ok: true; bytes: number } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: "请输入图片大小限制" };
+  }
+  const match = trimmed.match(/^(\d+(?:\.\d+)?)\s*(b|k|kb|kib|m|mb|mib|g|gb|gib)?$/i);
+  if (!match) {
+    return { ok: false, error: "格式无效，请输入数字或带单位的值（如 33177600、512KB、10M）" };
+  }
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) {
+    return { ok: false, error: "图片大小限制必须大于 0" };
+  }
+  const unit = (match[2] ?? "b").toLowerCase();
+  const multiplier =
+    unit === "b"
+      ? 1
+      : unit === "k" || unit === "kb" || unit === "kib"
+        ? 1024
+        : unit === "m" || unit === "mb" || unit === "mib"
+          ? 1024 * 1024
+          : 1024 * 1024 * 1024;
+  const bytes = Math.round(value * multiplier);
+  if (!Number.isFinite(bytes) || bytes < 1) {
+    return { ok: false, error: "图片大小限制必须至少为 1 B" };
+  }
+  if (bytes > MAX_CONFIGURABLE_IMAGE_BYTES) {
+    return { ok: false, error: "图片大小限制不能超过 512 MB" };
+  }
+  return { ok: true, bytes };
+}
+
+function formatImageLimitMb(bytes: number): string {
+  const safeBytes = Number.isFinite(bytes) && bytes > 0 ? bytes : DEFAULT_MAX_IMAGE_BYTES;
+  const mb = safeBytes / (1024 * 1024);
+  if (mb < 0.01) {
+    return "< 0.01 MB";
+  }
+  return `${Number(mb.toFixed(2))} MB`;
+}
 
 function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
