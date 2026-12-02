@@ -14,4 +14,7 @@ pub use unsupported::SystemClipboard;
 #[cfg(target_os = "windows")]
 pub use windows::SystemClipboard;
 
-pub use common::thumbnail_data_url;
+pub use common::{
+    decode_png_to_rgba, encode_png_fast, legacy_image_content, thumbnail_data_url,
+    thumbnail_data_url_from_rgba, ObservedClipboard,
+};

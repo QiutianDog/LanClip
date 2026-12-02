@@ -3,11 +3,19 @@ use std::collections::HashMap;
 
 pub const DISCOVERY_PORT: u16 = 44777;
 pub const TRANSFER_PORT: u16 = 44778;
-pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const LEGACY_MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const DEFAULT_MAX_IMAGE_BYTES: u64 = 3840 * 2160 * 4;
+pub const MAX_CONFIGURABLE_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_RAW_CLIPBOARD_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+pub const IMAGE_PNG_CAPABILITY: &str = "img-png-bin-v1";
 pub const ONLINE_TTL_MILLIS: u64 = 8_000;
 pub const FILE_CHUNK_SIZE: usize = 1024 * 1024;
 pub const MAX_FILE_HISTORY: usize = 30;
 pub const FILE_TMP_DIR_NAME: &str = ".lanclip-tmp";
+
+fn default_max_image_bytes() -> u64 {
+    DEFAULT_MAX_IMAGE_BYTES
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +33,8 @@ pub struct PersistedConfig {
     pub sync_enabled: bool,
     #[serde(default)]
     pub tray_icon_style: TrayIconStyle,
+    #[serde(default = "default_max_image_bytes")]
+    pub max_image_bytes: u64,
     #[serde(default)]
     pub file_receive_dir: Option<String>,
     pub peers: HashMap<String, TrustedPeer>,
@@ -42,6 +52,7 @@ impl PersistedConfig {
             device_name: computer,
             sync_enabled: true,
             tray_icon_style: TrayIconStyle::White,
+            max_image_bytes: DEFAULT_MAX_IMAGE_BYTES,
             file_receive_dir: None,
             peers: HashMap::new(),
             mirror_devices: HashMap::new(),
@@ -283,6 +294,8 @@ pub struct DiscoveryBeacon {
     pub device_name: String,
     pub port: u16,
     pub pairing: bool,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +319,13 @@ pub enum WireMessage {
         device_id: String,
         nonce: String,
         ciphertext: String,
+    },
+    ImagePush {
+        device_id: String,
+        width: usize,
+        height: usize,
+        nonce: String,
+        payload_len: usize,
     },
     Ping {
         device_id: String,
@@ -339,6 +359,7 @@ pub struct AppSnapshot {
     pub device_name: String,
     pub sync_enabled: bool,
     pub tray_icon_style: TrayIconStyle,
+    pub max_image_bytes: u64,
     pub file_receive_dir: String,
     pub pairing: Option<PairingSession>,
     pub peers: Vec<PeerView>,
@@ -460,5 +481,20 @@ mod tests {
         }"#;
         let config: PersistedConfig = serde_json::from_str(config_json).unwrap();
         assert_eq!(config.file_receive_dir, None);
+        assert_eq!(config.max_image_bytes, 3840 * 2160 * 4);
+    }
+
+    #[test]
+    fn discovery_beacon_without_capabilities_remains_compatible() {
+        let json = r#"{
+            "protocol":1,
+            "deviceId":"dev-1",
+            "deviceName":"主机",
+            "port":44778,
+            "pairing":false
+        }"#;
+        let beacon: DiscoveryBeacon = serde_json::from_str(json).unwrap();
+        assert_eq!(beacon.protocol, 1);
+        assert!(beacon.capabilities.is_empty());
     }
 }

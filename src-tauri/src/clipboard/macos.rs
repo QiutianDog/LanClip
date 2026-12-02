@@ -1,4 +1,4 @@
-use super::common::{decode_image, image_content, text_hash};
+use super::common::{decode_image, observed_image, text_hash, ObservedClipboard};
 use crate::model::ClipboardContent;
 use arboard::{Clipboard, ImageData};
 use std::{borrow::Cow, sync::Mutex};
@@ -14,18 +14,20 @@ impl SystemClipboard {
         })
     }
 
-    pub fn read(&self) -> Option<(ClipboardContent, String)> {
+    pub fn read(&self) -> Option<ObservedClipboard> {
         let mut clipboard = self.inner.lock().ok()?;
         if let Ok(image) = clipboard.get_image() {
-            if let Some(content) = image_content(image.width, image.height, &image.bytes) {
-                return Some(content);
+            if let Some(observed) =
+                observed_image(image.width, image.height, image.bytes.into_owned())
+            {
+                return Some(observed);
             }
         }
 
         if let Ok(text) = clipboard.get_text() {
             if !text.is_empty() {
                 let hash = text_hash(&text);
-                return Some((ClipboardContent::Text { text }, hash));
+                return Some(ObservedClipboard::Text { text, hash });
             }
         }
         None
@@ -60,5 +62,16 @@ impl SystemClipboard {
                 Ok(hash)
             }
         }
+    }
+
+    pub fn write_rgba(&self, width: usize, height: usize, bytes: Vec<u8>) -> Result<(), String> {
+        let mut clipboard = self.inner.lock().map_err(|_| "剪贴板暂时不可用")?;
+        clipboard
+            .set_image(ImageData {
+                width,
+                height,
+                bytes: Cow::Owned(bytes),
+            })
+            .map_err(|e| e.to_string())
     }
 }

@@ -1,15 +1,20 @@
 use crate::{
-    clipboard::{thumbnail_data_url, SystemClipboard},
+    clipboard::{
+        decode_png_to_rgba, encode_png_fast, legacy_image_content, thumbnail_data_url,
+        thumbnail_data_url_from_rgba, ObservedClipboard, SystemClipboard,
+    },
     crypto::{
-        decode_key, decrypt, encode_key, encrypt, pairing_key, pairing_proof, random_key,
-        verify_pairing_proof,
+        decode_key, decrypt, decrypt_bytes, encode_key, encrypt, encrypt_bytes, pairing_key,
+        pairing_proof, random_key, verify_pairing_proof,
     },
     model::{
         ClipboardContent, DiscoveredDevice, DiscoveryBeacon, TransferRecord, TrustedPeer,
-        WireMessage, DISCOVERY_PORT, TRANSFER_PORT,
+        WireMessage, DISCOVERY_PORT, IMAGE_PNG_CAPABILITY, LEGACY_MAX_IMAGE_BYTES,
+        MAX_CONFIGURABLE_IMAGE_BYTES, TRANSFER_PORT,
     },
     state::{now_millis, AppState},
 };
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{io, sync::Arc};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -20,6 +25,7 @@ use tokio::{
 
 pub type SharedState = Arc<RwLock<AppState>>;
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+const MAX_IMAGE_FRAME_BYTES: usize = MAX_CONFIGURABLE_IMAGE_BYTES as usize + 64 * 1024;
 const HEARTBEAT_PAYLOAD: &[u8] = b"lanclip-heartbeat-v1";
 
 pub fn start(state: SharedState, clipboard: Arc<SystemClipboard>) {
@@ -46,6 +52,7 @@ async fn discovery_sender(state: SharedState) {
                 device_name: state.config.device_name.clone(),
                 port: TRANSFER_PORT,
                 pairing: state.pairing.is_some(),
+                capabilities: vec![IMAGE_PNG_CAPABILITY.into()],
             }
         };
         if let Ok(payload) = serde_json::to_vec(&beacon) {
@@ -76,6 +83,13 @@ async fn discovery_receiver(state: SharedState) {
         }
         let now = now_millis();
         let address = sender.ip().to_string();
+        let supports_image_v2 = beacon
+            .capabilities
+            .iter()
+            .any(|cap| cap == IMAGE_PNG_CAPABILITY);
+        state
+            .peer_image_v2_support
+            .insert(beacon.device_id.clone(), supports_image_v2);
         state.discovered.insert(
             beacon.device_id.clone(),
             DiscoveredDevice {
@@ -242,6 +256,126 @@ async fn handle_connection(
                 content_type: content.kind().into(),
                 preview: content.preview(),
                 byte_size: content.byte_size(),
+                created_at: now_millis(),
+                success: true,
+                thumbnail_data_url,
+            });
+            if endpoint_changed {
+                let _ = state.save();
+            }
+            drop(state);
+            write_frame(&mut stream, &WireMessage::Ack)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        WireMessage::ImagePush {
+            device_id,
+            width,
+            height,
+            nonce,
+            payload_len,
+        } => {
+            let (key, peer_name, enabled) = {
+                let state = state.read().await;
+                let Some(peer) = state.config.peers.get(&device_id) else {
+                    write_frame(
+                        &mut stream,
+                        &WireMessage::Error {
+                            reason: "设备未受信任".into(),
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                    return Ok(());
+                };
+                (
+                    decode_key(&peer.shared_key)?,
+                    peer.device_name.clone(),
+                    state.config.sync_enabled,
+                )
+            };
+            if !enabled {
+                write_frame(
+                    &mut stream,
+                    &WireMessage::Error {
+                        reason: "接收端已暂停同步".into(),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            if payload_len < 32 || payload_len > MAX_IMAGE_FRAME_BYTES {
+                write_frame(
+                    &mut stream,
+                    &WireMessage::Error {
+                        reason: "图片载荷大小超出允许范围".into(),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            let nonce_bytes: [u8; 24] = STANDARD
+                .decode(&nonce)
+                .map_err(|e| e.to_string())?
+                .try_into()
+                .map_err(|_| "无效的消息随机数".to_string())?;
+            let mut encrypted = vec![0u8; payload_len];
+            timeout(Duration::from_secs(30), stream.read_exact(&mut encrypted))
+                .await
+                .map_err(|_| "读取图片数据超时".to_string())?
+                .map_err(|e| e.to_string())?;
+            let plaintext = decrypt_bytes(&key, &nonce_bytes, &encrypted)?;
+            if plaintext.len() < 16 {
+                return Err("图片数据损坏".into());
+            }
+            let inner_width = u64::from_le_bytes(
+                plaintext[0..8]
+                    .try_into()
+                    .map_err(|_| "图片尺寸头损坏".to_string())?,
+            ) as usize;
+            let inner_height = u64::from_le_bytes(
+                plaintext[8..16]
+                    .try_into()
+                    .map_err(|_| "图片尺寸头损坏".to_string())?,
+            ) as usize;
+            if inner_width != width || inner_height != height {
+                return Err("图片尺寸校验失败".into());
+            }
+            let png_len = plaintext.len() - 16;
+            let (dec_width, dec_height, rgba, hash, thumbnail_data_url) =
+                tokio::task::spawn_blocking(move || -> Result<_, String> {
+                    let png_slice = &plaintext[16..];
+                    let (w, h, rgba, hash) = decode_png_to_rgba(png_slice)?;
+                    if w != width || h != height {
+                        return Err("PNG 尺寸与元数据不匹配".into());
+                    }
+                    let thumb = thumbnail_data_url_from_rgba(w, h, &rgba);
+                    Ok((w, h, rgba, hash, thumb))
+                })
+                .await
+                .map_err(|e| e.to_string())??;
+
+            clipboard.write_rgba(dec_width, dec_height, rgba)?;
+            let mut state = state.write().await;
+            let endpoint_changed = remember_peer_endpoint(
+                &mut state,
+                &device_id,
+                &peer_name,
+                remote_address.ip().to_string(),
+                TRANSFER_PORT,
+            );
+            state.peer_image_v2_support.insert(device_id, true);
+            state.last_remote_hash = Some(hash.clone());
+            state.last_observed_hash = Some(hash);
+            state.add_transfer(TransferRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                direction: "received".into(),
+                peer_name,
+                content_type: "image".into(),
+                preview: format!("图片 {} × {}", dec_width, dec_height),
+                byte_size: png_len,
                 created_at: now_millis(),
                 success: true,
                 thumbnail_data_url,
@@ -520,31 +654,32 @@ async fn clipboard_monitor(state: SharedState, clipboard: Arc<SystemClipboard>) 
         let image_not_ready = image_announced
             && observed
                 .as_ref()
-                .is_some_and(|(content, _)| matches!(content, ClipboardContent::Text { .. }));
+                .is_some_and(|item| matches!(item, ObservedClipboard::Text { .. }));
         if sequence_changed && (observed.is_none() || image_not_ready) {
             for _ in 0..5 {
                 sleep(Duration::from_millis(80)).await;
                 observed = clipboard.read();
                 if observed
                     .as_ref()
-                    .is_some_and(|(content, _)| matches!(content, ClipboardContent::Image { .. }))
+                    .is_some_and(|item| matches!(item, ObservedClipboard::Image { .. }))
                     || (!image_announced && observed.is_some())
                 {
                     break;
                 }
             }
         }
-        let Some((content, hash)) = observed else {
+        let Some(observed) = observed else {
             continue;
         };
-        if image_announced && matches!(content, ClipboardContent::Text { .. }) {
+        if image_announced && matches!(observed, ObservedClipboard::Text { .. }) {
             continue;
         }
         if sequence != 0 {
             last_sequence = sequence;
         }
+        let hash = observed.hash().to_string();
 
-        let (local_device_id, targets) = {
+        let (local_device_id, max_image_bytes, targets) = {
             let mut state = state.write().await;
             if !initialized {
                 initialized = true;
@@ -562,52 +697,228 @@ async fn clipboard_monitor(state: SharedState, clipboard: Arc<SystemClipboard>) 
             if !state.config.sync_enabled {
                 continue;
             }
+            let targets = state
+                .config
+                .peers
+                .values()
+                .filter_map(|peer| {
+                    let (address, port) =
+                        resolve_peer_endpoint(peer, state.discovered.get(&peer.device_id))?;
+                    let v2_support = state.peer_image_v2_support.get(&peer.device_id).copied();
+                    Some((peer.clone(), address, port, v2_support))
+                })
+                .collect::<Vec<_>>();
             (
                 state.config.device_id.clone(),
-                state
-                    .config
-                    .peers
-                    .values()
-                    .filter_map(|peer| {
-                        let (address, port) =
-                            resolve_peer_endpoint(peer, state.discovered.get(&peer.device_id))?;
-                        Some((peer.clone(), address, port))
-                    })
-                    .collect::<Vec<_>>(),
+                state.config.max_image_bytes,
+                targets,
             )
         };
-        let thumbnail_data_url = thumbnail_data_url(&content);
 
-        for (peer, address, port) in targets {
-            let mut result = send_content(&local_device_id, &peer, &address, port, &content).await;
-            if result.is_err() {
-                sleep(Duration::from_millis(350)).await;
-                result = send_content(&local_device_id, &peer, &address, port, &content).await;
-            }
-            let mut state = state.write().await;
-            if result.is_ok() {
-                let endpoint_changed = remember_peer_endpoint(
-                    &mut state,
-                    &peer.device_id,
-                    &peer.device_name,
-                    address.clone(),
-                    port,
-                );
-                if endpoint_changed {
-                    let _ = state.save();
+        if targets.is_empty() {
+            continue;
+        }
+
+        match observed {
+            ObservedClipboard::Text { text, .. } => {
+                let content = ClipboardContent::Text { text };
+                for (peer, address, port, _) in targets {
+                    let mut result =
+                        send_content(&local_device_id, &peer, &address, port, &content).await;
+                    if result.is_err() {
+                        sleep(Duration::from_millis(350)).await;
+                        result =
+                            send_content(&local_device_id, &peer, &address, port, &content).await;
+                    }
+                    let mut state = state.write().await;
+                    if result.is_ok() {
+                        let endpoint_changed = remember_peer_endpoint(
+                            &mut state,
+                            &peer.device_id,
+                            &peer.device_name,
+                            address.clone(),
+                            port,
+                        );
+                        if endpoint_changed {
+                            let _ = state.save();
+                        }
+                    }
+                    state.add_transfer(TransferRecord {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        direction: "sent".into(),
+                        peer_name: peer.device_name,
+                        content_type: content.kind().into(),
+                        preview: content.preview(),
+                        byte_size: content.byte_size(),
+                        created_at: now_millis(),
+                        success: result.is_ok(),
+                        thumbnail_data_url: None,
+                    });
                 }
             }
-            state.add_transfer(TransferRecord {
-                id: uuid::Uuid::new_v4().to_string(),
-                direction: "sent".into(),
-                peer_name: peer.device_name,
-                content_type: content.kind().into(),
-                preview: content.preview(),
-                byte_size: content.byte_size(),
-                created_at: now_millis(),
-                success: result.is_ok(),
-                thumbnail_data_url: thumbnail_data_url.clone(),
-            });
+            ObservedClipboard::Image {
+                width,
+                height,
+                rgba,
+                ..
+            } => {
+                let rgba = Arc::new(rgba);
+                let rgba_for_encode = rgba.clone();
+                let Ok(Ok((png_bytes, thumbnail_data_url))) =
+                    tokio::task::spawn_blocking(move || -> Result<_, String> {
+                        let png = encode_png_fast(width, height, &rgba_for_encode)?;
+                        if png.len() as u64 > max_image_bytes {
+                            return Ok((Vec::new(), None));
+                        }
+                        let thumb = thumbnail_data_url_from_rgba(width, height, &rgba_for_encode);
+                        Ok((png, thumb))
+                    })
+                    .await
+                else {
+                    continue;
+                };
+                if png_bytes.is_empty() {
+                    continue;
+                }
+
+                let mut v2_plaintext = Vec::with_capacity(16 + png_bytes.len());
+                v2_plaintext.extend_from_slice(&(width as u64).to_le_bytes());
+                v2_plaintext.extend_from_slice(&(height as u64).to_le_bytes());
+                v2_plaintext.extend_from_slice(&png_bytes);
+                let png_len = png_bytes.len();
+                let mut legacy_content_cache: Option<Option<ClipboardContent>> = None;
+
+                for (peer, address, port, known_v2) in targets {
+                    let (success, byte_size, detected_v2) = match known_v2 {
+                        Some(true) => {
+                            let mut res = send_image_v2(
+                                &local_device_id,
+                                &peer,
+                                &address,
+                                port,
+                                width,
+                                height,
+                                &v2_plaintext,
+                            )
+                            .await;
+                            if res.is_err() {
+                                sleep(Duration::from_millis(350)).await;
+                                res = send_image_v2(
+                                    &local_device_id,
+                                    &peer,
+                                    &address,
+                                    port,
+                                    width,
+                                    height,
+                                    &v2_plaintext,
+                                )
+                                .await;
+                            }
+                            (res.is_ok(), png_len, None)
+                        }
+                        Some(false) => {
+                            let legacy_content = legacy_content_cache.get_or_insert_with(|| {
+                                legacy_image_content(width, height, &rgba)
+                            });
+                            if let Some(content) = legacy_content.as_ref() {
+                                let mut res =
+                                    send_content(&local_device_id, &peer, &address, port, content)
+                                        .await;
+                                if res.is_err() {
+                                    sleep(Duration::from_millis(350)).await;
+                                    res = send_content(
+                                        &local_device_id,
+                                        &peer,
+                                        &address,
+                                        port,
+                                        content,
+                                    )
+                                    .await;
+                                }
+                                (res.is_ok(), content.byte_size(), None)
+                            } else {
+                                (false, rgba.len().min(LEGACY_MAX_IMAGE_BYTES + 1), None)
+                            }
+                        }
+                        None => {
+                            let mut res = send_image_v2(
+                                &local_device_id,
+                                &peer,
+                                &address,
+                                port,
+                                width,
+                                height,
+                                &v2_plaintext,
+                            )
+                            .await;
+                            if matches!(res, Err(ImageSendError::Failed)) {
+                                sleep(Duration::from_millis(350)).await;
+                                res = send_image_v2(
+                                    &local_device_id,
+                                    &peer,
+                                    &address,
+                                    port,
+                                    width,
+                                    height,
+                                    &v2_plaintext,
+                                )
+                                .await;
+                            }
+                            match res {
+                                Ok(()) => (true, png_len, Some(true)),
+                                Err(ImageSendError::UnsupportedProtocol) => {
+                                    let legacy_content =
+                                        legacy_content_cache.get_or_insert_with(|| {
+                                            legacy_image_content(width, height, &rgba)
+                                        });
+                                    if let Some(content) = legacy_content.as_ref() {
+                                        let fallback = send_content(
+                                            &local_device_id,
+                                            &peer,
+                                            &address,
+                                            port,
+                                            content,
+                                        )
+                                        .await;
+                                        (fallback.is_ok(), content.byte_size(), Some(false))
+                                    } else {
+                                        (false, rgba.len(), Some(false))
+                                    }
+                                }
+                                Err(ImageSendError::Failed) => (false, png_len, None),
+                            }
+                        }
+                    };
+
+                    let mut state = state.write().await;
+                    if let Some(v2) = detected_v2 {
+                        state.peer_image_v2_support.insert(peer.device_id.clone(), v2);
+                    }
+                    if success {
+                        let endpoint_changed = remember_peer_endpoint(
+                            &mut state,
+                            &peer.device_id,
+                            &peer.device_name,
+                            address.clone(),
+                            port,
+                        );
+                        if endpoint_changed {
+                            let _ = state.save();
+                        }
+                    }
+                    state.add_transfer(TransferRecord {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        direction: "sent".into(),
+                        peer_name: peer.device_name,
+                        content_type: "image".into(),
+                        preview: format!("图片 {} × {}", width, height),
+                        byte_size,
+                        created_at: now_millis(),
+                        success,
+                        thumbnail_data_url: thumbnail_data_url.clone(),
+                    });
+                }
+            }
         }
     }
 }
@@ -654,6 +965,77 @@ pub(crate) fn remember_peer_endpoint(
         },
     );
     endpoint_changed
+}
+
+#[derive(Debug)]
+enum ImageSendError {
+    UnsupportedProtocol,
+    Failed,
+}
+
+async fn send_image_v2(
+    local_device_id: &str,
+    peer: &TrustedPeer,
+    address: &str,
+    port: u16,
+    width: usize,
+    height: usize,
+    plaintext_payload: &[u8],
+) -> Result<(), ImageSendError> {
+    let key = decode_key(&peer.shared_key).map_err(|_| ImageSendError::Failed)?;
+    let (nonce, ciphertext) =
+        encrypt_bytes(&key, plaintext_payload).map_err(|_| ImageSendError::Failed)?;
+    let mut stream = timeout(
+        Duration::from_secs(5),
+        TcpStream::connect(format!("{address}:{port}")),
+    )
+    .await
+    .map_err(|_| ImageSendError::Failed)?
+    .map_err(|_| ImageSendError::Failed)?;
+
+    write_frame(
+        &mut stream,
+        &WireMessage::ImagePush {
+            device_id: local_device_id.to_string(),
+            width,
+            height,
+            nonce: STANDARD.encode(nonce),
+            payload_len: ciphertext.len(),
+        },
+    )
+    .await
+    .map_err(map_image_io_err)?;
+
+    timeout(Duration::from_secs(30), stream.write_all(&ciphertext))
+        .await
+        .map_err(|_| ImageSendError::Failed)?
+        .map_err(map_image_io_err)?;
+
+    match timeout(Duration::from_secs(30), read_frame(&mut stream))
+        .await
+        .map_err(|_| ImageSendError::Failed)?
+    {
+        Ok(WireMessage::Ack) => Ok(()),
+        Ok(WireMessage::Error { reason }) => {
+            if reason == "不支持的消息" {
+                Err(ImageSendError::UnsupportedProtocol)
+            } else {
+                Err(ImageSendError::Failed)
+            }
+        }
+        Ok(_) => Err(ImageSendError::Failed),
+        Err(err) => Err(map_image_io_err(err)),
+    }
+}
+
+fn map_image_io_err(err: io::Error) -> ImageSendError {
+    match err.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe => ImageSendError::UnsupportedProtocol,
+        _ => ImageSendError::Failed,
+    }
 }
 
 async fn send_content(
@@ -762,5 +1144,93 @@ mod tests {
         assert!(is_heartbeat_payload(b"lanclip-heartbeat-v1"));
         assert!(!is_heartbeat_payload(b"lanclip-heartbeat-v2"));
         assert!(!is_heartbeat_payload(b""));
+    }
+
+    #[tokio::test]
+    async fn send_image_v2_reports_unsupported_when_legacy_peer_closes_on_unknown_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = encode_key(&random_key());
+
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Simulate old client reading the frame and failing to deserialize unknown ImagePush variant
+            let _ = read_frame(&mut sock).await;
+            drop(sock);
+        });
+
+        let mut test_peer = peer(Some("127.0.0.1"));
+        test_peer.shared_key = shared;
+        let payload = vec![0u8; 32];
+        let res = send_image_v2(
+            "local-1",
+            &test_peer,
+            "127.0.0.1",
+            addr.port(),
+            2,
+            2,
+            &payload,
+        )
+        .await;
+        assert!(matches!(res, Err(ImageSendError::UnsupportedProtocol)));
+    }
+
+    #[tokio::test]
+    async fn send_image_v2_round_trips_encrypted_png_binary_payload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let raw_key = random_key();
+        let shared = encode_key(&raw_key);
+
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        let png = encode_png_fast(2, 2, &rgba).unwrap();
+        let mut plaintext = Vec::with_capacity(16 + png.len());
+        plaintext.extend_from_slice(&(2u64).to_le_bytes());
+        plaintext.extend_from_slice(&(2u64).to_le_bytes());
+        plaintext.extend_from_slice(&png);
+
+        let server_rgba = rgba.clone();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let msg = read_frame(&mut sock).await.unwrap();
+            match msg {
+                WireMessage::ImagePush {
+                    width,
+                    height,
+                    nonce,
+                    payload_len,
+                    ..
+                } => {
+                    assert_eq!((width, height), (2, 2));
+                    let mut encrypted = vec![0u8; payload_len];
+                    sock.read_exact(&mut encrypted).await.unwrap();
+                    let nonce_bytes: [u8; 24] =
+                        STANDARD.decode(nonce).unwrap().try_into().unwrap();
+                    let dec = decrypt_bytes(&raw_key, &nonce_bytes, &encrypted).unwrap();
+                    let (w, h, dec_rgba, _) = decode_png_to_rgba(&dec[16..]).unwrap();
+                    assert_eq!((w, h), (2, 2));
+                    assert_eq!(dec_rgba, server_rgba);
+                    write_frame(&mut sock, &WireMessage::Ack).await.unwrap();
+                }
+                other => panic!("unexpected wire message: {:?}", other),
+            }
+        });
+
+        let mut test_peer = peer(Some("127.0.0.1"));
+        test_peer.shared_key = shared;
+        let res = send_image_v2(
+            "local-1",
+            &test_peer,
+            "127.0.0.1",
+            addr.port(),
+            2,
+            2,
+            &plaintext,
+        )
+        .await;
+        assert!(res.is_ok());
+        server_task.await.unwrap();
     }
 }

@@ -1,3 +1,4 @@
+use super::common::ObservedClipboard;
 use crate::model::ClipboardContent;
 
 pub struct SystemClipboard;
@@ -7,7 +8,7 @@ impl SystemClipboard {
         Err("LanClip 当前仅支持 Windows 和 macOS 剪贴板".into())
     }
 
-    pub fn read(&self) -> Option<(ClipboardContent, String)> {
+    pub fn read(&self) -> Option<ObservedClipboard> {
         None
     }
 
@@ -20,6 +21,15 @@ impl SystemClipboard {
     }
 
     pub fn write(&self, _content: &ClipboardContent) -> Result<String, String> {
+        Err("当前平台暂不支持剪贴板写入".into())
+    }
+
+    pub fn write_rgba(
+        &self,
+        _width: usize,
+        _height: usize,
+        _bytes: Vec<u8>,
+    ) -> Result<(), String> {
         Err("当前平台暂不支持剪贴板写入".into())
     }
 }

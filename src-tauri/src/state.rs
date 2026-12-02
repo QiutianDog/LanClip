@@ -33,6 +33,7 @@ pub struct AppState {
     pub file_handles: HashMap<String, FileTaskHandle>,
     pub folder_receive_roots: HashMap<(String, String, String), String>,
     pub active_temp_keys: HashSet<String>,
+    pub peer_image_v2_support: HashMap<String, bool>,
     pub last_observed_hash: Option<String>,
     pub last_remote_hash: Option<String>,
 }
@@ -78,6 +79,7 @@ impl AppState {
             file_handles: HashMap::new(),
             folder_receive_roots: HashMap::new(),
             active_temp_keys: HashSet::new(),
+            peer_image_v2_support: HashMap::new(),
             last_observed_hash: None,
             last_remote_hash: None,
         };
@@ -165,6 +167,7 @@ impl AppState {
             device_name: self.config.device_name.clone(),
             sync_enabled: self.config.sync_enabled,
             tray_icon_style: self.config.tray_icon_style,
+            max_image_bytes: self.config.max_image_bytes,
             file_receive_dir: self.resolved_file_receive_dir().to_string_lossy().into_owned(),
             pairing: self.pairing.clone(),
             peers,

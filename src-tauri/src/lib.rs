@@ -11,7 +11,7 @@ mod system;
 use clipboard::SystemClipboard;
 use model::{
     AppSnapshot, MirrorDeviceView, PairingSession, SystemStatus, TrayIconStyle,
-    TrustedMirrorDevice,
+    TrustedMirrorDevice, MAX_CONFIGURABLE_IMAGE_BYTES,
 };
 use network::SharedState;
 use rand::Rng;
@@ -128,6 +128,19 @@ async fn set_peer_file_transfer(
         .get_mut(&device_id)
         .ok_or_else(|| "未找到该配对设备".to_string())?;
     peer.file_transfer_enabled = enabled;
+    state.save()
+}
+
+#[tauri::command]
+async fn set_max_image_bytes(
+    state: State<'_, SharedState>,
+    max_image_bytes: u64,
+) -> Result<(), String> {
+    if max_image_bytes == 0 || max_image_bytes > MAX_CONFIGURABLE_IMAGE_BYTES {
+        return Err("图片大小限制需在 1 B 到 512 MB 之间".into());
+    }
+    let mut state = state.write().await;
+    state.config.max_image_bytes = max_image_bytes;
     state.save()
 }
 
@@ -581,6 +594,7 @@ pub fn run() {
             unpair_device,
             clear_history,
             set_peer_file_transfer,
+            set_max_image_bytes,
             set_file_receive_dir,
             send_files,
             pause_file_transfer,
